@@ -1541,17 +1541,7 @@ QObject *QQmlObjectCreator::populateInstanceAndAliasBindings(
         if (!flags.testFlag(InitFlag::IsContextObject))
             return true;
 
-        while (!pendingAliasBindings.empty()) {
-            for (std::vector<PendingAliasBinding>::iterator it = pendingAliasBindings.begin();
-                    it != pendingAliasBindings.end(); ) {
-                if ((*it)(sharedState.data()))
-                    it = pendingAliasBindings.erase(it);
-                else
-                    ++it;
-            }
-        }
-
-        return true;
+        return resolvePendingAliasBindings();
     };
 
     QObject *scopeObject = instance;
@@ -1861,6 +1851,24 @@ void QQmlObjectCreator::clear()
     phase = Done;
 }
 
+bool QQmlObjectCreator::resolvePendingAliasBindings()
+{
+    // An alias can become resolvable after another binding in this pass.
+    // Compact once per pass, preserving the order of unresolved bindings.
+    while (!pendingAliasBindings.empty()) {
+        auto &bindings = pendingAliasBindings;
+        const auto end = std::remove_if(bindings.begin(), bindings.end(),
+                [this](PendingAliasBinding &apply) { return apply(sharedState.data()); });
+        if (end == bindings.end()) {
+            bindings.clear();
+            recordError({}, QStringLiteral("Cannot resolve alias binding target"));
+            return false;
+        }
+        bindings.erase(end, bindings.end());
+    }
+    return true;
+}
+
 void QQmlObjectCreator::registerPostHocRequiredProperties(const QV4::CompiledData::Binding *binding)
 {
     const qsizetype oldRequiredPropertiesCount = sharedState->requiredProperties.size();
@@ -1871,7 +1879,6 @@ void QQmlObjectCreator::registerPostHocRequiredProperties(const QV4::CompiledDat
 
     for (int propertyIndex = 0; propertyIndex != _compiledObject->propertyCount(); ++propertyIndex) {
         const QV4::CompiledData::Property* property = _compiledObject->propertiesBegin() + propertyIndex;
-        const QQmlPropertyData *propertyData = _propertyCache->property(_propertyCache->propertyOffset() + propertyIndex);
         // only compute stringAt if there's a chance for the lookup to succeed
         auto postHocIt = postHocRequired.isEmpty() ? postHocRequired.end() : postHocRequired.find(stringAt(property->nameIndex()));
         if (!property->isRequired() && postHocRequired.end() == postHocIt)
@@ -1880,6 +1887,7 @@ void QQmlObjectCreator::registerPostHocRequiredProperties(const QV4::CompiledDat
             postHocRequired.erase(postHocIt);
         if (isContextObject)
             sharedState->hadTopLevelRequiredProperties = true;
+        const auto *propertyData = _propertyCache->property(_propertyCache->propertyOffset() + propertyIndex);
         sharedState->requiredProperties.insert({_qobject, propertyData},
                                                RequiredPropertyInfo {compilationUnit->stringAt(property->nameIndex()), compilationUnit->finalUrl(), property->location, {}});
 
@@ -1918,24 +1926,7 @@ void QQmlObjectCreator::registerPostHocRequiredProperties(const QV4::CompiledDat
         return { 0, _propertyCache->propertyCount() }; // 1.
     };
     const auto [offset, count] = getPropertyCacheRange();
-    for (int i = offset; i < count; ++i) {
-        const QQmlPropertyData *propertyData = _propertyCache->maybeUnresolvedProperty(i);
-        if (!propertyData)
-            continue;
-        // TODO: the property might be a grouped property (in which case we need
-        // to dive into its sub-properties and check whether there are any
-        // required elements there) - QTBUG-96544
-        if (!propertyData->isRequired() && postHocRequired.isEmpty())
-            continue;
-        QString name = propertyData->name(_qobject);
-        const auto postHocIt = postHocRequired.constFind(name);
-        if (postHocIt == postHocRequired.constEnd()) {
-            if (!propertyData->isRequired())
-                continue;
-        } else {
-            postHocRequired.erase(postHocIt);
-        }
-
+    const auto registerProperty = [&](const QQmlPropertyData *propertyData, QString name) {
         if (isContextObject)
             sharedState->hadTopLevelRequiredProperties = true;
         sharedState->requiredProperties.insert(
@@ -1943,6 +1934,21 @@ void QQmlObjectCreator::registerPostHocRequiredProperties(const QV4::CompiledDat
                 RequiredPropertyInfo {
                     std::move(name), compilationUnit->finalUrl(), _compiledObject->location, {}
                 });
+    };
+    if (postHocRequired.isEmpty()) {
+        _propertyCache->forEachRequiredProperty(offset, count, [&](const QQmlPropertyData *property) {
+            registerProperty(property, property->name(_qobject));
+        });
+    } else {
+        // A post-hoc declaration can name a non-required inherited property.
+        for (int i = offset; i < count; ++i) {
+            const auto *property = _propertyCache->maybeUnresolvedProperty(i);
+            if (!property || (!property->isRequired() && postHocRequired.isEmpty()))
+                continue;
+            QString name = property->name(_qobject);
+            if (postHocRequired.remove(name) || property->isRequired())
+                registerProperty(property, std::move(name));
+        }
     }
 
     if (binding && binding->isAttachedProperty()
@@ -1968,13 +1974,9 @@ void QQmlObjectCreator::registerPostHocRequiredProperties(const QV4::CompiledDat
                 continue;
             postHocRequired.erase(postHocIt);
 
-            if (isContextObject)
-                sharedState->hadTopLevelRequiredProperties = true;
-            sharedState->requiredProperties.insert(
-                    {_qobject, propertyData},
-                    RequiredPropertyInfo {
-                        std::move(name), compilationUnit->finalUrl(), _compiledObject->location, {}
-                    });
+            registerProperty(propertyData, std::move(name));
+            if (postHocRequired.isEmpty())
+                break;
         }
     }
 
@@ -2195,14 +2197,7 @@ void QQmlObjectCreator::repopulateBindings(
     setupBindings(BindingMode::ApplyImmediate);
 
     if (flags.testFlag(InitFlag::IsContextObject)) {
-        while (!pendingAliasBindings.empty()) {
-            for (auto it = pendingAliasBindings.begin(); it != pendingAliasBindings.end();) {
-                if ((*it)(sharedState.data()))
-                    it = pendingAliasBindings.erase(it);
-                else
-                    ++it;
-            }
-        }
+        resolvePendingAliasBindings();
     }
 
     // Restore swapped state.

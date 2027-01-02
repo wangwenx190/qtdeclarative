@@ -1266,6 +1266,7 @@ void BaselineAssembler::cmpeqInt(int lhs)
     if (PlatformAssembler::ArgInRegCount < 2)
         pasm()->addPtr(TrustedImm32(2 * PlatformAssembler::PointerSize), PlatformAssembler::StackPointerRegister);
     pasm()->popValueAligned();
+    checkException();
     auto done = pasm()->jump();
     isIntOrBool.link(pasm());
     pasm()->compare32(PlatformAssembler::Equal, PlatformAssembler::AccumulatorRegisterValue,
@@ -1290,6 +1291,7 @@ void BaselineAssembler::cmpneInt(int lhs)
     if (PlatformAssembler::ArgInRegCount < 2)
         pasm()->addPtr(TrustedImm32(2 * PlatformAssembler::PointerSize), PlatformAssembler::StackPointerRegister);
     pasm()->popValueAligned();
+    checkException();
     auto done = pasm()->jump();
     isIntOrBool.link(pasm());
     pasm()->compare32(PlatformAssembler::NotEqual, PlatformAssembler::AccumulatorRegisterValue,

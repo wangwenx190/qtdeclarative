@@ -302,7 +302,37 @@ class VisitAll : public AST::Visitor
 public:
     VisitAll() = default;
 
-    static QSet<int> uiKinds();
+    static constexpr bool isUiKind(int kind)
+    {
+        switch (kind) {
+        case AST::Node::Kind_UiObjectMemberList:
+        case AST::Node::Kind_UiArrayMemberList:
+        case AST::Node::Kind_UiParameterList:
+        case AST::Node::Kind_UiHeaderItemList:
+        case AST::Node::Kind_UiEnumMemberList:
+        case AST::Node::Kind_UiAnnotationList:
+        case AST::Node::Kind_UiArrayBinding:
+        case AST::Node::Kind_UiImport:
+        case AST::Node::Kind_UiObjectBinding:
+        case AST::Node::Kind_UiObjectDefinition:
+        case AST::Node::Kind_UiInlineComponent:
+        case AST::Node::Kind_UiObjectInitializer:
+        case AST::Node::Kind_UiPragmaValueList:
+        case AST::Node::Kind_UiPragma:
+        case AST::Node::Kind_UiProgram:
+        case AST::Node::Kind_UiPublicMember:
+        case AST::Node::Kind_UiQualifiedId:
+        case AST::Node::Kind_UiScriptBinding:
+        case AST::Node::Kind_UiSourceElement:
+        case AST::Node::Kind_UiEnumDeclaration:
+        case AST::Node::Kind_UiVersionSpecifier:
+        case AST::Node::Kind_UiRequired:
+        case AST::Node::Kind_UiAnnotation:
+            return true;
+        default:
+            return false;
+        }
+    }
 
     void throwRecursionDepthError() override { }
 

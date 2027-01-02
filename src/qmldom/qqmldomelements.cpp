@@ -1660,7 +1660,7 @@ public:
 
     bool preVisit(AST::Node *n) override
     {
-        if (!VisitAll::uiKinds().contains(n->kind)) {
+        if (!VisitAll::isUiKind(n->kind)) {
             qsizetype start = n->firstSourceLocation().begin();
             qsizetype end = n->lastSourceLocation().end();
             if (!firstNodeInRange && minStart <= start && end <= maxEnd && start < end)

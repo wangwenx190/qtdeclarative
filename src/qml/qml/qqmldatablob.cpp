@@ -13,6 +13,8 @@
 #include <QtQml/qqmlengine.h>
 
 #include <QtCore/qcryptographichash.h>
+#include <QtCore/qset.h>
+#include <QtCore/qvarlengtharray.h>
 
 #include <qtqml_tracepoints_p.h>
 
@@ -347,13 +349,44 @@ void QQmlDataBlob::addDependency(const QQmlDataBlob::Ptr &blob)
             return;
     }
 
-    m_waitingFor.append(blob);
-    blob->m_waitingOnMe.append(this);
+    // Adding this -> blob closes a cycle exactly when blob already reaches
+    // this. Check before retaining it so the outstanding graph stays acyclic.
+    const auto closesCycle = [&]() {
+        const QQmlDataBlob *node = blob.data();
+        if (node == this)
+            return true;
+        if (m_waitingOnMe.isEmpty())
+            return false;
 
-    setStatus(WaitingForDependencies);
+        // Follow a simple chain without allocating any traversal state.
+        while (node->m_waitingFor.size() == 1) {
+            node = node->m_waitingFor.constFirst().data();
+            if (node == this)
+                return true;
+        }
+        if (node->m_waitingFor.isEmpty())
+            return false;
 
-    // Check circular dependency
-    if (m_waitingOnMe.indexOf(blob.data()) >= 0) {
+        // Branches may share dependencies. Visit each such dependency once,
+        // without recursing on the type loader's stack.
+        QSet<const QQmlDataBlob *> visited;
+        QVarLengthArray<const QQmlDataBlob *, 16> pending;
+        pending.append(node);
+        while (!pending.isEmpty()) {
+            const auto *current = pending.last();
+            pending.removeLast();
+            for (const auto &dep : current->m_waitingFor) {
+                if (dep.data() == this)
+                    return true;
+                if (dep->m_waitingFor.isEmpty() || visited.contains(dep.data()))
+                    continue;
+                visited.insert(dep.data());
+                pending.append(dep.data());
+            }
+        }
+        return false;
+    };
+    if (closesCycle()) {
         qCWarning(lcCycle) << "Cyclic dependency detected between" << this->url().toString()
                            << "and" << blob->url().toString();
         QQmlError error;
@@ -361,7 +394,11 @@ void QQmlDataBlob::addDependency(const QQmlDataBlob::Ptr &blob)
         error.setDescription(QString::fromLatin1("Cyclic dependency detected between \"%1\" and \"%2\"")
                                      .arg(url().toString(), blob->url().toString()));
         setError(error);
+        return;
     }
+    m_waitingFor.append(blob);
+    blob->m_waitingOnMe.append(this);
+    setStatus(WaitingForDependencies);
 }
 
 /*!

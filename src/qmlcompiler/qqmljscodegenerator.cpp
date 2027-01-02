@@ -476,12 +476,6 @@ void QQmlJSCodeGenerator::generate_Debug()
 
 static QString toNumericString(double value)
 {
-    if (value >= std::numeric_limits<int>::min() && value <= std::numeric_limits<int>::max()) {
-        const int i = value;
-        if (i == value)
-            return QString::number(i);
-    }
-
     switch (qFpClassify(value)) {
     case FP_INFINITE: {
         const QString inf = u"std::numeric_limits<double>::infinity()"_s;
@@ -495,7 +489,9 @@ static QString toNumericString(double value)
         break;
     }
 
-    return QString::number(value, 'f', std::numeric_limits<double>::max_digits10);
+    // Emit a floating-point literal even for integral doubles. Fixed decimal
+    // formatting loses tiny values and integer conversion erases negative zero.
+    return QString::number(value, 'e', std::numeric_limits<double>::max_digits10 - 1);
 }
 
 void QQmlJSCodeGenerator::generate_LoadConst(int index)

@@ -1870,14 +1870,7 @@ void tst_qmldiskcache::compositeAttachedCycleIndirectABC()
     //   CompositeB.qml extends TestAttachableB and uses "CompositeC.value: 2"
     //   CompositeC.qml extends TestAttachableC and uses "CompositeA.value: 3"
     //
-    // The type loader currently only detects direct A↔B cycles in
-    // addDependency(). Indirect cycles (A→B→C→A) are not detected
-    // and cause all three types to wait on each other indefinitely.
-    // This test verifies that the cycle is detected; until the type
-    // loader gains transitive cycle detection this test is expected
-    // to fail.
-
-    QSKIP("Type loader does not detect indirect dependency cycles yet (only direct A<->B).");
+    // The loader must report the cycle rather than waiting indefinitely.
 
     qmlRegisterType<TestAttachable>("TestModule", 1, 0, "TestAttachable");
     qmlRegisterType<TestAttachableB>("TestModule", 1, 0, "TestAttachableB");

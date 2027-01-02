@@ -18,6 +18,7 @@
 
 #include <QtQml/QtQml>
 #include <QtGui/QFont>
+#include <QtCore/qspan.h>
 
 #include "qqstylekitpropertypath_p.h"
 
@@ -67,7 +68,7 @@ public:
         const QQStyleKitPropertyGroup *group,
         const QQSK::Property property);
 
-    static const QList<QQStyleKitExtendableControlType> &baseTypesForType(
+    static QSpan<const QQStyleKitExtendableControlType> baseTypesForType(
         QQStyleKitExtendableControlType exactType);
 
 private:
@@ -100,14 +101,14 @@ private:
     static QVariant readPropertyInRelevantControls(
         const QQStyleKitControls *controls, const PropertyPathIds &ids,
         const QQStyleKitExtendableControlType exactType,
-        const QList<QQStyleKitExtendableControlType> &baseTypes);
+        QSpan<const QQStyleKitExtendableControlType> baseTypes);
 
     static QVariant readPropertyInVariations(
         const QList<QPointer<QQStyleKitVariation>> &variations,
         const QQStyleKitStyleAndThemeBase *styleOrTheme,
         const PropertyPathIds &ids,
         const QQStyleKitExtendableControlType exactType,
-        const QList<QQStyleKitExtendableControlType> &baseTypes);
+        QSpan<const QQStyleKitExtendableControlType> baseTypes);
 
     static QVariant readPropertyInStyle(
         QQStyleKitStyle *style,

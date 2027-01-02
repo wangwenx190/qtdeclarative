@@ -14,6 +14,8 @@
 #include <private/qqmljsutils_p.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 
 QT_BEGIN_NAMESPACE
 
@@ -375,7 +377,6 @@ void Compiler::compileType(
     };
     current.propertyInitializer.component.cppType = current.cppType + u"&";
     current.propertyInitializer.component.name = u"component"_s;
-    current.propertyInitializer.initializedCache.cppType = u"QSet<QString>"_s;
     current.propertyInitializer.initializedCache.name = u"initializedCache"_s;
 
     current.baselineCtor.name = current.cppType;
@@ -398,7 +399,7 @@ void Compiler::compileType(
     const Variable engine(u"QQmlEngine*"_s, u"engine"_s);
     const Variable parent(u"QObject*"_s, u"parent"_s, u"nullptr"_s);
     const Variable initializedCache(
-        u"[[maybe_unused]] const QSet<QString>&"_s,
+        QString(), // filled once the initializer property count is known
         u"initializedCache"_s,
         u"{}"_s
     );
@@ -531,7 +532,11 @@ void Compiler::compilePropertyInitializer(Type &current, const QQmlJSScope::Cons
 
     current.propertyInitializer.constructor.initializerList << u"component{component}"_s;
 
-    const auto properties = type->properties().values();
+    auto properties = type->properties().values();
+    std::sort(properties.begin(), properties.end(), [](const auto &a, const auto &b) {
+        return a.propertyName() < b.propertyName();
+    });
+    auto &bits = current.propertyInitializer.propertyBits;
     for (const auto &property: properties) {
         if (property.index() == -1) continue;
         if (property.isPrivate()) continue;
@@ -602,9 +607,14 @@ void Compiler::compilePropertyInitializer(Type &current, const QQmlJSScope::Cons
                 current.propertyInitializer.component.name, property.write(), name);
         }
 
-        compiledSetter.body << u"%1.insert(QStringLiteral(\"%2\"));"_s.arg(
-            current.propertyInitializer.initializedCache.name, name);
+        const int bit = bits.size();
+        bits.insert(name, bit);
+        compiledSetter.body << u"initializedCache[%1] = true;"_s.arg(bit);
     }
+    const QString bitset = u"std::bitset<%1>"_s.arg(bits.size());
+    current.propertyInitializer.initializedCache.cppType = bitset;
+    current.setComplexBindings.parameterList[2].cppType =
+            u"[[maybe_unused]] const %1&"_s.arg(bitset);
 }
 
 void Compiler::compileTypeElements(Type &current, const QQmlJSScope::ConstPtr &type)
@@ -1737,7 +1747,13 @@ void Compiler::compileBindingByType(Type &current, const QQmlJSMetaPropertyBindi
         break;
     }
     case QQmlSA::BindingType::NumberLiteral: {
-        assignToProperty(metaProperty, QString::number(binding.numberValue()));
+        const double number = binding.numberValue();
+        // QString::number defaults to six significant digits. Keep the exact
+        // binary64 value when the host compiler parses the generated literal.
+        const auto literal = number == 0 && std::signbit(number)
+                ? u"-0.0"_s
+                : QString::number(number, 'g', std::numeric_limits<double>::max_digits10);
+        assignToProperty(metaProperty, literal);
         break;
     }
     case QQmlSA::BindingType::StringLiteral: {
@@ -1965,7 +1981,8 @@ void Compiler::compileScriptBinding(Type &current, const QQmlJSMetaPropertyBindi
                 bindingTarget, // binding target
                 // value types are special and are bound through valueTypeIndex
                 accessor.isValueType ? QQmlJSScope::ConstPtr() : objectType, absoluteIndex,
-                property, valueTypeIndex, accessor.name);
+                property, valueTypeIndex, accessor.name,
+                current.propertyInitializer.propertyBits.value(property.propertyName(), -1));
         break;
     }
     case QQmlSA::ScriptBindingKind::SignalHandler: {
@@ -2005,8 +2022,9 @@ void Compiler::compileScriptBinding(Type &current, const QQmlJSMetaPropertyBindi
         current.children << compileScriptBindingPropertyChangeHandler(
                 binding, objectType, m_urlMethodName, bindingFunctorName, objectClassName);
 
-        current.setComplexBindings.body << u"if (!%1.contains(QStringLiteral(\"%2\")))"_s.arg(
-            current.propertyInitializer.initializedCache.name, propertyName);
+        const int bit = current.propertyInitializer.propertyBits.value(propertyName, -1);
+        if (bit >= 0)
+            current.setComplexBindings.body << u"if (!initializedCache[%1])"_s.arg(bit);
 
         // TODO: this could be dropped if QQmlEngine::setContextForObject() is
         // done before currently generated C++ object is constructed

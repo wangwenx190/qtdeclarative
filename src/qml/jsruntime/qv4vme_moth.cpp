@@ -351,31 +351,12 @@ static inline const QV4::Value &constant(Function *function, int index)
     return function->compilationUnit->constants[index].asValue<QV4::Value>();
 }
 
-static bool compareEqualInt(QV4::Value &accumulator, QV4::Value lhs, int rhs)
+static bool compareEqualInt(const QV4::Value &lhs, int rhs)
 {
-  redo:
-    if (lhs.isUndefined())
-        return false;
-    if (lhs.isManagedOrUndefined()) {
-        // LHS: Managed
-        if (lhs.m()->internalClass->vtable->isString)
-            return RuntimeHelpers::stringToNumber(static_cast<String &>(lhs).toQString()) == rhs;
-        accumulator = lhs;
-        lhs = QV4::Value::fromReturnedValue(RuntimeHelpers::objectDefaultValue(&static_cast<QV4::Object &>(accumulator), PREFERREDTYPE_HINT));
-        goto redo;
-    }
-
-    switch (lhs.quickType()) {
-    case QV4::Value::QT_Empty:
-        Q_UNREACHABLE();
-    case QV4::Value::QT_Null:
-        return false;
-    case QV4::Value::QT_Bool:
-    case QV4::Value::QT_Int:
-        return lhs.int_32() == rhs;
-    default: // double
+    if (lhs.isDouble())
         return lhs.doubleValue() == rhs;
-    }
+    // Managed values include Symbols, which cannot be cast to Object.
+    return Runtime::CompareEqual::call(lhs, QV4::Value::fromInt32(rhs));
 }
 
 #define STORE_IP() frame->instructionPointer = int(code - function->codeData);
@@ -1117,7 +1098,7 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
             acc = Encode(ACC.int_32() == lhs);
         } else {
             STORE_ACC();
-            acc = Encode(compareEqualInt(accumulator, ACC, lhs));
+            acc = Encode(compareEqualInt(accumulator, lhs));
             CHECK_EXCEPTION;
         }
     MOTH_END_INSTR(CmpEqInt)
@@ -1127,7 +1108,7 @@ QV4::ReturnedValue VME::interpret(JSTypesStackFrame *frame, ExecutionEngine *eng
             acc = Encode(bool(ACC.int_32() != lhs));
         } else {
             STORE_ACC();
-            acc = Encode(!compareEqualInt(accumulator, ACC, lhs));
+            acc = Encode(!compareEqualInt(accumulator, lhs));
             CHECK_EXCEPTION;
         }
     MOTH_END_INSTR(CmpNeInt)

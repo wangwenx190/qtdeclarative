@@ -80,13 +80,7 @@ void QV4::Compiler::StringTableGenerator::serialize(CompiledData::Unit *unit)
 
         QV4::CompiledData::String *s = reinterpret_cast<QV4::CompiledData::String *>(stringData);
         Q_ASSERT(reinterpret_cast<uintptr_t>(s) % alignof(QV4::CompiledData::String) == 0);
-        Q_ASSERT(qstr.size() >= 0);
-        s->size = qstr.size();
-
-        ushort *uc = reinterpret_cast<ushort *>(reinterpret_cast<char *>(s) + sizeof(*s));
-        qToLittleEndian<ushort>(qstr.constData(), s->size, uc);
-        uc[s->size] = 0;
-
+        s->initialize(qstr);
         stringData += QV4::CompiledData::String::calculateSize(qstr);
     }
 }

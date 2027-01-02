@@ -3,6 +3,8 @@
 // Qt-Security score:significant
 
 #include "ftw/qhashedstring_p.h"
+#include <QtCore/qdir.h>
+#include <algorithm>
 #include "jsapi/qjsmanagedvalue.h"
 #include "jsapi/qjsprimitivevalue.h"
 #include "qqmlmetatype_p.h"
@@ -839,12 +841,23 @@ QQmlType QQmlMetaType::findOrCreateFactualInlineComponentType(
 int QQmlMetaType::registerUnitCacheHook(
         const QQmlPrivate::RegisterQmlUnitCacheHook &hookRegistration)
 {
-    if (hookRegistration.structVersion > 1)
-        qFatal("qmlRegisterType(): Cannot mix incompatible QML versions.");
+    if (hookRegistration.structVersion != 2 && hookRegistration.structVersion != 3)
+        qFatal("Regenerate QML cache loaders with this version of qmlcachegen.");
 
     QQmlMetaTypeDataPtr data;
-    data->lookupCachedQmlUnit << hookRegistration.lookupCachedQmlUnit;
+    data->unitDirectories[hookRegistration.directoryHash].append(&hookRegistration);
     return 0;
+}
+
+void QQmlMetaType::unregisterUnitCacheHook(const QQmlPrivate::RegisterQmlUnitCacheHook *hook)
+{
+    QQmlMetaTypeDataPtr data;
+    auto it = data->unitDirectories.find(hook->directoryHash);
+    if (it == data->unitDirectories.end())
+        return;
+    it->removeAll(hook);
+    if (it->isEmpty())
+        data->unitDirectories.erase(it);
 }
 
 QQmlType QQmlMetaType::registerSequentialContainer(
@@ -1986,17 +1999,62 @@ QList<QQmlType> QQmlMetaType::qmlSingletonTypes()
     return retn;
 }
 
-static bool isFullyTyped(const QQmlPrivate::CachedQmlUnit *unit)
+// Registration order resolves duplicate paths. A hash hit never substitutes
+// for a directory or file-name comparison.
+static const QQmlPrivate::CachedQmlUnit *lookupResource(
+        const QQmlMetaTypeDataPtr &data, QStringView path)
 {
-    quint32 numTypedFunctions = 0;
-    for (const QQmlPrivate::AOTCompiledFunction *function = unit->aotCompiledFunctions;
-         function; ++function) {
-        if (function->functionPtr)
-            ++numTypedFunctions;
-        else
-            return false;
+    const qsizetype split = path.lastIndexOf(u'/') + 1;
+    const QStringView directory = path.left(split);
+    const QStringView fileName = path.sliced(split);
+    auto it = data->unitDirectories.constFind(qt_hash(directory));
+    if (it == data->unitDirectories.cend())
+        return nullptr;
+    for (const auto *group : *it) {
+        if (group->directory != directory)
+            continue;
+        if (group->structVersion == 3) {
+            const uint mask = group->indexMask;
+            uint bucket = group->fileHash(fileName) & mask;
+            while (const uint index = group->fileIndex[bucket]) {
+                const auto &entry = group->entries[index - 1];
+                if (entry.fileName == fileName)
+                    return entry.unit;
+                bucket = (bucket + 1) & mask;
+            }
+            continue;
+        }
+        const auto *end = group->entries + group->count;
+        const auto *entry = std::lower_bound(group->entries, end, fileName,
+                [](const auto &item, QStringView key) { return item.fileName < key; });
+        if (entry != end && entry->fileName == fileName)
+            return entry->unit;
     }
-    return numTypedFunctions == unit->qmlData->functionTableSize;
+    return nullptr;
+}
+
+static const QQmlPrivate::CachedQmlUnit *lookupUnit(const QQmlMetaTypeDataPtr &data, const QUrl &uri)
+{
+    for (const auto lookup : data->lookupCachedQmlUnit) {
+        if (const auto *unit = lookup(uri))
+            return unit;
+    }
+    if (data->unitDirectories.isEmpty() || uri.scheme() != QLatin1String("qrc"))
+        return nullptr;
+
+    // Generated resource paths are absolute and normalized. The common case
+    // needs no file-system normalization. Retry only if it changes the key.
+    const QString path = uri.path();
+    if (path.isEmpty())
+        return nullptr;
+    if (path.startsWith(u'/')) {
+        if (const auto *unit = lookupResource(data, path))
+            return unit;
+    }
+    QString clean = QDir::cleanPath(path);
+    if (!clean.startsWith(u'/'))
+        clean.prepend(u'/');
+    return clean == path ? nullptr : lookupResource(data, clean);
 }
 
 const QQmlPrivate::CachedQmlUnit *QQmlMetaType::findCachedCompilationUnit(
@@ -2005,29 +2063,27 @@ const QQmlPrivate::CachedQmlUnit *QQmlMetaType::findCachedCompilationUnit(
     Q_ASSERT(mode != RejectAll);
     const QQmlMetaTypeDataPtr data;
 
-    for (const auto lookup : std::as_const(data->lookupCachedQmlUnit)) {
-        if (const QQmlPrivate::CachedQmlUnit *unit = lookup(uri)) {
-            QString error;
-            if (!unit->qmlData->verifyHeader(QDateTime(), &error)) {
-                qCDebug(DBG_DISK_CACHE) << "Error loading pre-compiled file " << uri << ":" << error;
-                if (status)
-                    *status = CachedUnitLookupError::VersionMismatch;
-                return nullptr;
-            }
-
-            if (mode == RequireFullyTyped && !isFullyTyped(unit)) {
-                qCDebug(DBG_DISK_CACHE)
-                        << "Error loading pre-compiled file " << uri
-                        << ": compilation unit contains functions not compiled to native code.";
-                if (status)
-                    *status = CachedUnitLookupError::NotFullyTyped;
-                return nullptr;
-            }
-
+    if (const auto *unit = lookupUnit(data, uri)) {
+        QString error;
+        if (!unit->qmlData->verifyHeader(QDateTime(), &error)) {
+            qCDebug(DBG_DISK_CACHE) << "Error loading pre-compiled file " << uri << ":" << error;
             if (status)
-                *status = CachedUnitLookupError::NoError;
-            return unit;
+                *status = CachedUnitLookupError::VersionMismatch;
+            return nullptr;
         }
+
+        if (mode == RequireFullyTyped && unit->nativeFunctionCount != unit->qmlData->functionTableSize) {
+            qCDebug(DBG_DISK_CACHE)
+                    << "Error loading pre-compiled file " << uri
+                    << ": compilation unit contains functions not compiled to native code.";
+            if (status)
+                *status = CachedUnitLookupError::NotFullyTyped;
+            return nullptr;
+        }
+
+        if (status)
+            *status = CachedUnitLookupError::NoError;
+        return unit;
     }
 
     qCDebug(DBG_DISK_CACHE) << "No ahead-of-time compiled unit found for" << uri;

@@ -215,7 +215,7 @@ void CodeGenerator::generate_createBindingOnProperty(
         QStringList *block, const QString &unitVarName, const QString &scope,
         qsizetype functionIndex, const QString &target, const QQmlJSScope::ConstPtr &targetType,
         int propertyIndex, const QQmlJSMetaProperty &p, int valueTypeIndex,
-        const QString &subTarget)
+        const QString &subTarget, int propertyBit)
 {
     const QString propName = QQmlJSUtils::toLiteral(p.propertyName());
     if (QString bindable = p.bindable(); !bindable.isEmpty()) {
@@ -236,7 +236,8 @@ void CodeGenerator::generate_createBindingOnProperty(
         }
 
         *block += prologue;
-        *block << u"if (!initializedCache.contains(QStringLiteral(\"%1\")))"_s.arg(p.propertyName());
+        if (propertyBit >= 0)
+            *block << u"if (!initializedCache[%1])"_s.arg(propertyBit);
         *block << u"    "_s + value + u"->" + bindable + u"().setBinding(" + createBindingForBindable + u");";
         *block += epilogue;
     } else {
@@ -247,7 +248,8 @@ void CodeGenerator::generate_createBindingOnProperty(
                 + QString::number(propertyIndex) + u", " + QString::number(valueTypeIndex) + u", "
                 + propName + u")";
         // Note: in this version, the binding is set implicitly
-        *block << u"if (!initializedCache.contains(QStringLiteral(\"%1\")))"_s.arg(p.propertyName());
+        if (propertyBit >= 0)
+            *block << u"if (!initializedCache[%1])"_s.arg(propertyBit);
         *block << createBindingForNonBindable + u";";
     }
 }

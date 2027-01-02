@@ -3,6 +3,7 @@
 // Qt-Security score:critical data-parser
 
 #include "qv4compileddata_p.h"
+#include <private/qv4string_p.h>
 
 #include <private/inlinecomponentutils_p.h>
 #include <private/qqmlscriptdata_p.h>
@@ -21,6 +22,17 @@ QT_BEGIN_NAMESPACE
 namespace QV4 {
 namespace CompiledData {
 
+void String::initialize(const QString &value)
+{
+    Q_ASSERT(value.size() <= INT_MAX);
+    uint subtype;
+    hash = QV4::String::createHashValue(value.constData(), int(value.size()), &subtype);
+    lengthAndFlags = uint(value.size())
+            | (subtype == Heap::StringOrSymbol::StringType_ArrayIndex ? ArrayIndex : 0u);
+    auto *characters = reinterpret_cast<ushort *>(this + 1);
+    qToLittleEndian<ushort>(value.constData(), value.size(), characters);
+    characters[value.size()] = 0;
+}
 
 bool Unit::verifyHeader(QDateTime expectedSourceTimeStamp, QString *errorString) const
 {
@@ -115,11 +127,10 @@ CompilationUnit::~CompilationUnit()
 #endif
 }
 
-QString CompilationUnit::localCacheFilePath(const QUrl &url)
+static QString cacheFileForSource(const QString &localSourcePath, bool createDirectory)
 {
     static const QByteArray envCachePath = qgetenv("QML_DISK_CACHE_PATH");
 
-    const QString localSourcePath = QQmlFile::urlToLocalFileOrQrc(url);
     const QString cacheFileSuffix
             = QFileInfo(localSourcePath + QLatin1Char('c')).completeSuffix();
     QCryptographicHash fileNameHash(QCryptographicHash::Sha1);
@@ -128,9 +139,15 @@ QString CompilationUnit::localCacheFilePath(const QUrl &url)
             ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
                     + QLatin1String("/qmlcache/")
             : QString::fromLocal8Bit(envCachePath) + QLatin1String("/");
-    QDir::root().mkpath(directory);
+    if (createDirectory)
+        QDir::root().mkpath(directory);
     return directory + QString::fromUtf8(fileNameHash.result().toHex())
             + QLatin1Char('.') + cacheFileSuffix;
+}
+
+QString CompilationUnit::localCacheFilePath(const QUrl &url)
+{
+    return cacheFileForSource(QQmlFile::urlToLocalFileOrQrc(url), true);
 }
 
 template<typename Target>
@@ -152,8 +169,10 @@ bool CompilationUnit::loadFromDisk(
     const QString sourcePath = QQmlFile::urlToLocalFileOrQrc(url);
     auto cacheFile = std::make_unique<CompilationUnitMapper>();
 
-    const QStringList cachePaths = { sourcePath + QLatin1Char('c'), localCacheFilePath(url) };
-    for (const QString &cachePath : cachePaths) {
+    // A valid sidecar needs neither a hashed path nor a writable cache directory.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const QString cachePath = attempt == 0 ? sourcePath + QLatin1Char('c')
+                                               : cacheFileForSource(sourcePath, false);
         Unit *mappedUnit = cacheFile->get(cachePath, sourceTimeStamp, errorString);
         if (!mappedUnit)
             continue;

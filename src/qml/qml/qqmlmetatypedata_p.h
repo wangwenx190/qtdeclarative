@@ -110,6 +110,7 @@ struct QQmlMetaTypeData
 
     QList<QQmlPrivate::AutoParentFunction> parentFunctions;
     QList<QQmlPrivate::QmlUnitCacheLookupFunction> lookupCachedQmlUnit;
+    QHash<uint, QList<const QQmlPrivate::RegisterQmlUnitCacheHook *>> unitDirectories;
 
     QHash<const QMetaObject *, QQmlPropertyCache::ConstPtr> propertyCaches;
 

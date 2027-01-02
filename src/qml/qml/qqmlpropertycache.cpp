@@ -286,7 +286,7 @@ QQmlPropertyCache::Ptr QQmlPropertyCache::createStandalone(
     return result;
 }
 
-QQmlPropertyCache::~QQmlPropertyCache()
+void QQmlPropertyCache::clearArguments()
 {
     QQmlPropertyCacheMethodArguments *args = argumentsCache;
     while (args) {
@@ -296,6 +296,12 @@ QQmlPropertyCache::~QQmlPropertyCache()
         args = next;
     }
 
+    argumentsCache = nullptr;
+}
+
+QQmlPropertyCache::~QQmlPropertyCache()
+{
+    clearArguments();
     // We must clear this prior to releasing the parent incase it is a
     // linked hash
     stringCache.clear();
@@ -344,6 +350,7 @@ QQmlPropertyCache::Ptr QQmlPropertyCache::rebased(const ConstPtr &parent) const
 
     cache->propertyIndexCacheStart = parent->propertyCount();
     cache->propertyIndexCache = propertyIndexCache;
+    cache->requiredProperties = requiredProperties;
 
     cache->methodIndexCacheStart = parent->methodCount();
     cache->methodIndexCache = methodIndexCache;
@@ -366,10 +373,23 @@ QQmlPropertyCache::Ptr QQmlPropertyCache::rebased(const ConstPtr &parent) const
 
     for (QQmlPropertyData &data : cache->propertyIndexCache)
         shiftData(data, deltaProperty, oldPropertyStart);
+    const auto shiftMethod = [&](QQmlPropertyData &data) {
+        shiftData(data, deltaMethod, oldMethodStart);
+        // The source cache can be invalidated or released independently.
+        // Dynamic methods own the argument block, including the return type.
+        if (data.isFunction() && !data.hasMetaObject()) {
+            if (const auto *args = data.arguments()) {
+                const auto names = args->names ? *args->names : QList<QByteArray>();
+                auto *copy = cache->createArgumentsObject(names.size(), names);
+                ::memcpy(copy->types, args->types, (names.size() + 1) * sizeof(QMetaType));
+                data.setArguments(copy);
+            }
+        }
+    };
     for (QQmlPropertyData &data : cache->methodIndexCache)
-        shiftData(data, deltaMethod, oldMethodStart);
+        shiftMethod(data);
     for (QQmlPropertyData &data : cache->signalHandlerIndexCache)
-        shiftData(data, deltaMethod, oldMethodStart);
+        shiftMethod(data);
 
     cache->stringCache.linkAndReserve(
             parent->stringCache, ownPropertyCount() + ownMethodCount() + ownSignalCount());
@@ -771,6 +791,8 @@ void QQmlPropertyCache::append(const QMetaObject *metaObject,
     // update() should have reserved enough space in the vector that this doesn't cause a realloc
     // and invalidate the stringCache.
     propertyIndexCache.resize(propCount - propertyIndexCacheStart);
+    requiredProperties.clear();
+    const bool isGadget = !metaObject->inherits(&QObject::staticMetaObject);
     for (int ii = propOffset; ii < propCount; ++ii) {
         QMetaProperty p = metaObject->property(ii);
         if (!p.isScriptable())
@@ -809,11 +831,8 @@ void QQmlPropertyCache::append(const QMetaObject *metaObject,
         else
             doSetNamedProperty(QHashedCStringRef(str, len), ii, data);
 
-        bool isGadget = true;
-        for (const QMetaObject *it = metaObject; it != nullptr; it = it->superClass()) {
-            if (it == &QObject::staticMetaObject)
-                isGadget = false;
-        }
+        if (data->isRequired())
+            requiredProperties.append(ii - propertyIndexCacheStart);
 
         // otherwise always dispatch over a 'normal' meta-call so the QQmlValueType can intercept
         if (!isGadget && !data->isAlias())
@@ -854,7 +873,8 @@ void QQmlPropertyCache::invalidate(const QMetaObject *metaObject)
     methodIndexCache.clear();
     signalHandlerIndexCache.clear();
 
-    argumentsCache = nullptr;
+    clearArguments();
+    requiredProperties.clear();
 
     int pc = metaObject->propertyCount();
     int mc = metaObject->methodCount();
@@ -981,6 +1001,15 @@ QQmlPropertyCache::AppendResult QQmlPropertyCache::setPropertyAttr(
 {
     Q_ASSERT(!insertIndex || (*insertIndex >= 0 && *insertIndex < propertyIndexCache.size()));
     const auto insertData = [&](const QQmlPropertyData &data) {
+        if (insertIndex || data.isRequired()) {
+            const int index = insertIndex.value_or(propertyIndexCache.size());
+            auto it = std::lower_bound(requiredProperties.begin(), requiredProperties.end(), index);
+            const bool present = it != requiredProperties.end() && *it == index;
+            if (data.isRequired() && !present)
+                requiredProperties.insert(it, index);
+            else if (!data.isRequired() && present)
+                requiredProperties.erase(it);
+        }
         if (insertIndex)
             propertyIndexCache[*insertIndex] = data;
         else

@@ -1,28 +1,64 @@
-qtdeclarative
-=============
+# Qt Declarative 定制版
 
-The qtdeclarative repository is home to QML, Qt Quick and several related modules:
+本仓库的 `main` 分支供 [Qt SDK](https://github.com/wangwenx190/qt-sdk) 使用。`upstream` 跟踪 [Qt Declarative 的 dev 分支](https://github.com/qt/qtdeclarative/tree/dev)。
 
-- [Qt Qml](https://doc.qt.io/qt-6/qtqml-index.html)
-- [Qt Qml Core](https://doc.qt.io/qt-6/qtqmlcore-index.html)
-- [Qt Qml Models](https://doc.qt.io/qt-6/qtqml-models-qmlmodule.html)
-- [Qt Qml WorkerScript](https://doc.qt.io/qt-6/qml-qtqml-workerscript-workerscript.html)
-- [Qt Qml XmlListModel](https://doc.qt.io/qt-6/qml-qtqml-xmllistmodel-xmllistmodel.html)
-- [Qt Quick](https://doc.qt.io/qt-6/qtquick-index.html)
-- [Qt Quick Controls 2](https://doc.qt.io/qt-6/qtquickcontrols-index.html)
-- [Qt Quick Layouts](https://doc.qt.io/qt-6/qtquicklayouts-index.html)
-- [Qt Quick Local Storage](https://doc.qt.io/qt-6/qtquick-localstorage-qmlmodule.html)
-- [Qt Quick Particles](https://doc.qt.io/qt-6/qtquick-particles-qmlmodule.html)
-- [Qt Quick Shapes](https://doc.qt.io/qt-6/qtquick-shapes-qmlmodule.html)
-- [Qt Quick Templates](https://doc.qt.io/qt-6/qtquick-templates2-qmlmodule.html)
-- [Qt Quick Test](https://doc.qt.io/qt-6/qtquicktest-index.html)
+## Qt Quick 场景图
 
-In addition, there are several Qt Labs modules:
+- 当不透明节点多次长距离搜索可合并对象时，按根节点、裁剪、几何和材质建立临时索引。纯色和纹理还用颜色或纹理比较键筛选候选项，保持原先的扫描顺序和完整合并判断。短列表及一次扫描就能合批的场景免建索引，半透明节点保留遮挡检查。
+- 批次直接记录是否已回收，省去每次回收时遍历整个对象池。没有元素删除时跳过批次清理，有空位时从首个空位开始移动后续批次。合批循环复用当前节点的几何和材质信息。
+- 图元变脏入队时由调用方统一通知窗口，消除一次位置变化触发的重复场景更新。同步时只改变变换矩阵的图元可跳过裁剪、透明度、特效和绘制节点检查。图层测试按设备像素比定位原始帧缓冲中的像素，避免高分屏上采样到错误区域。
+- 普通父子项挂接、移除时按需读取特效引用计数，避免分配额外状态。逆序销毁子项时直接移除末项，资源对象销毁也无需先做一次存在性扫描。
 
-- [Qt Labs Animation](https://doc.qt.io/qt-6/qt-labs-animation-qmlmodule.html)
-- [Qt Labs FolderListModel](https://doc.qt.io/qt-6/qml-qt-labs-folderlistmodel-folderlistmodel.html)
-- [Qt Labs Platform](https://doc.qt.io/qt-6/qtlabsplatform-index.html)
-- [Qt Labs Models](https://doc.qt.io/qt-6/qtqml-models-qmlmodule.html)
-- [Qt Labs Settings](https://doc.qt.io/qt-6/qml-qt-labs-settings-settings.html)
-- [Qt Labs Shared Image Provider](https://doc.qt.io/qt-6/qt-labs-sharedimage-qmlmodule.html)
-- [Qt Labs WavefrontMesh](https://doc.qt.io/qt-6/qt-labs-wavefrontmesh-qmlmodule.html)
+- 合并批次时，只有二维坐标且只需平移的顶点在复制过程中直接计算新坐标，减少对上传缓冲区的回读。支持 AVX2 和 Arm NEON 的构建可以同时处理多个点。尾部顶点逐个处理，交错属性和其他矩阵变换继续使用通用路径。
+- 一次需要生成至少 32 个新字形时，渲染线程可与全局线程池中的空闲线程分担距离场计算，缩短大量文字首次出现时的等待。字体查询、缓存更新和纹理上传仍在渲染线程上按原顺序完成。小批量或单线程配置继续串行计算。线程池忙时由渲染线程处理剩余任务。
+- 对常见的带颜色或纹理坐标的顶点，复制时只变换位置并原样保留其余字节。合并批次的 16 位和 32 位索引生成共用模板，在循环外读取基准索引，便于编译器向量化。
+
+## 样式与开发工具
+
+- StyleKit 读取控件属性时，用只读数组及其视图描述基类查找顺序，省去首次访问时创建和销毁多组动态列表的开销。
+- QML DOM 遍历语法树时，节点分类和注释过滤改为固定分支，避免每访问一个节点复制和查询哈希集合。编译器的诊断级别排序和默认前缀也由固定分支直接给出。
+
+## QML 加载依赖
+
+添加依赖前检查待加载组件的完整等待链，避免三个或更多类型间接循环引用时一直等待。单链直接遍历，分叉时才记录访问过的节点，避免把多处共用的依赖误判为环。重新启用原先跳过的三节点循环回归测试。
+
+## 生成的字节码与 C++
+
+- V4 在编译时折叠纯数值常量的加减乘除，保留负零，对除零和可能触发 JavaScript 类型转换的表达式继续按运行时语义求值。动态编译和离线字节码共用该逻辑。
+- V4 字符串记录在生成时保存哈希值和 JavaScript 数组索引分类。每条记录的头部从 4 字节增至 8 字节，加载后各引擎直接使用这些结果。动态追加的字符串由引擎处理。QML 预览的补丁写入复用同一格式，比较时先检查长度、类型和哈希，再逐字节确认相等。
+- `qmlcachegen` 在生成阶段按资源目录分组，预计算目录哈希并分别生成按文件名排序的只读表。加载时跨模块按目录定位，再在目录内二分查找，省去各模块重复处理同一 URL 的开销。相同路径按注册顺序解析，卸载模块时移除对应表。按固定大小分块写出字节码，减少生成器的临时内存和逐字节格式化开销。
+- 原生函数数量由生成的 C++ 在编译时确定，严格 AOT 模式直接与字节码函数总数比较，修复把函数表结尾的空记录误判为缺少原生实现的问题。
+- 修复 Ninja 增量构建漏生成的问题。Qt Quick 配置时编译器库可能尚未声明，生成构建规则时再解析目标。原生应用从同一 SDK 查找编译器库。资源加载器、逐文件编译结果和 `qmltc` 输出都跟踪编译器库的变化，避免只重建 DLL 后继续使用旧生成代码。
+- **升级要求**　字节码格式改为 `0x58`，资源加载器注册结构改为第 2 版。旧磁盘缓存会失效。应用、插件和静态模块中的预编译 QML、JS 及缓存加载器必须用配套工具重新生成并重新编译。
+- AOT 查找签名直接生成为校验语句，保留运行时类型校验并使用原子状态记录结果。没有签名时省去建表。生成浮点常量时保留微小值与负零。引擎各自决定是否使用原生代码，避免第一个引擎的缓存选项影响后续引擎。
+- `qmltc` 为各类型可以初始化的属性分配位索引，生成固定大小的位集。创建对象时无需为已初始化的属性维护字符串集合，同时保留调用者显式给定的属性值。数字字面量以双精度可往返的有效数字输出。QML 解释执行和原生绑定都使用 Qt Core 的浮点属性比较规则，避免正负零切换时丢失符号或漏发更新通知。
+
+## QML 加载与脚本执行
+
+- 属性缓存构建时按继承层记录必填属性的相对下标，创建组件、检查类型和实例化对象时只遍历这些下标。动态属性插入、重建和更换基类同步维护索引，按名称补充的必填声明仍单独解析。
+- 属性缓存失效时释放旧的方法参数，更换基类时复制动态方法所需的参数信息，避免原缓存释放后留下悬空引用。导出缓存构造函数默认使用的覆盖检查函数，使发行版外部调用方也能正常链接。
+- 延迟别名绑定每轮集中移除已完成项，按原顺序重试其余绑定。整轮都没有进展时给出错误，避免创建对象时无限循环。
+
+- 绝对路径和资源 URL 避免重复查询引擎的基础路径。读取磁盘缓存时先尝试源文件旁的编译结果，未命中才计算独立缓存路径，仅在写入时创建目录。仍校验缓存版本、源文件身份和内容。
+- 词法分析器集中扫描连续的 ASCII 标识符字符，减少逐字符状态更新，保留 Unicode、转义和换行处理。
+- V4 对普通类型化数组按元素类型一次分派填充和搜索，减少逐元素脚本值转换，便于编译器使用向量指令。浮点搜索保留 JavaScript 数值精度和 NaN 语义，共享缓冲区保留逐元素访问。普通浮点数组先检查查找值能否精确表示，再用 AVX2 或 ARM64 NEON 成组查找相等值和 NaN，保留首个命中位置及视图边界。AVX2 长数组每次合并四个向量的命中标志，只有出现候选时才按顺序定位，减少长距离搜索中的分支。填充值转换可能执行脚本，因此转换后再检查缓冲区并取得数据地址。
+- 类型化数组构造、子视图和复制操作使用普通与共享缓冲区的共同基类，修正共享缓冲区被当作零长度普通对象的问题。构造时检查偏移、长度和目标容量，元素类型不同但宽度相同时也按数值转换。测试覆盖共享写入、重叠复制、原子操作与跨类型复制。
+- 插件文件名前后缀和字节码查找类型映射改用编译期表。没有正则表达式的编译单元省去空数组分配。
+
+## 精简 QML 组件创建接口
+
+- 组件测试同步验证强类型接口拒绝无效父对象、报告多余参数以及移除绑定后的实际属性值，避免继续按已删除重载的行为判定。
+
+移除 Qt 6.3 起已弃用的 `QQmlComponent::createObject(QQmlV4FunctionPtr)` 重载，包括头文件声明和实现。旧重载直接接收 QML 引擎内部的调用参数，保留它会让同一个创建操作继续暴露两套入口。现在统一使用显式接收父对象和初始属性表的重载，调用者可以直接看出参数的含义。
+
+## 让 Qt Labs Platform 独立于 Qt Widgets
+
+即使 SDK 同时构建 Qt Widgets，Qt Labs Platform 也不再链接它。基于 Widgets 的系统托盘、菜单和菜单项，以及颜色、文件、字体和消息对话框的后备实现均不参与构建。
+
+这样，纯 Qt Quick 应用使用平台功能时不会间接引入整套 Widgets。相应地，如果目标平台未提供某个原生功能，应用不能再依赖本模块自动切换到 Widgets 实现。
+
+## 单独管理 ECMAScript 测试数据
+
+移除 Test262 测试集的子模块声明和固定版本引用。构建 QML 引擎和 Qt Quick 无需下载这份独立的语言一致性测试数据。运行相关测试时，需要另行提供测试集。
+
+[查看相对上游的完整差异](https://github.com/wangwenx190/qtdeclarative/compare/upstream...main) · [许可声明](LICENSES/)

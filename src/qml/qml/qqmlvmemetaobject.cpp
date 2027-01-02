@@ -1086,7 +1086,8 @@ int QQmlVMEMetaObject::metaCall(QObject *o, QMetaObject::Call c, int _id, void *
                             writeProperty(id, *reinterpret_cast<bool *>(a[0]));
                             break;
                         case QV4::CompiledData::CommonType::Real:
-                            needActivate = *reinterpret_cast<double *>(a[0]) != readPropertyAsDouble(id);
+                            needActivate = !QtPrivate::propertyValuesEqual(
+                                    *reinterpret_cast<double *>(a[0]), readPropertyAsDouble(id));
                             writeProperty(id, *reinterpret_cast<double *>(a[0]));
                             break;
                         case QV4::CompiledData::CommonType::String:

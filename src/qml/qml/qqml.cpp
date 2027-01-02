@@ -1052,8 +1052,8 @@ void QQmlPrivate::qmlunregister(RegistrationType type, quintptr data)
         QQmlMetaType::unregisterAutoParentFunction(reinterpret_cast<AutoParentFunction>(data));
         break;
     case QmlUnitCacheHookRegistration:
-        QQmlMetaType::removeCachedUnitLookupFunction(
-                reinterpret_cast<QmlUnitCacheLookupFunction>(data));
+        QQmlMetaType::unregisterUnitCacheHook(
+                reinterpret_cast<const RegisterQmlUnitCacheHook *>(data));
         break;
     case SequentialContainerRegistration:
         QQmlMetaType::unregisterSequentialContainer(data);

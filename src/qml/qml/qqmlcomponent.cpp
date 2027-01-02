@@ -823,7 +823,8 @@ void QQmlComponentPrivate::loadUrl(const QUrl &newUrl, QQmlComponent::Compilatio
     if (newUrl.isRelative()) {
         // The new URL is a relative URL like QUrl("main.qml").
         m_url = m_engine->baseUrl().resolved(QUrl(newUrl.toString()));
-    } else if (m_engine->baseUrl().isLocalFile() && newUrl.isLocalFile() && !QDir::isAbsolutePath(newUrl.toLocalFile())) {
+    } else if (newUrl.isLocalFile() && !QDir::isAbsolutePath(newUrl.toLocalFile())
+               && m_engine->baseUrl().isLocalFile()) {
         // The new URL is a file on disk but it's a relative path; e.g.:
         // QUrl::fromLocalFile("main.qml") or QUrl("file:main.qml")
         // We need to remove the scheme so that it becomes a relative URL with a relative path:
@@ -1192,14 +1193,13 @@ QObject *QQmlComponentPrivate::beginCreate(QQmlRefPointer<QQmlContextData> conte
         }
 
         if (propertyCache) {
-            for (int i = 0, propertyCount = propertyCache->propertyCount(); i < propertyCount; ++i) {
-                if (const QQmlPropertyData *propertyData = propertyCache->property(i); propertyData->isRequired()) {
-                    m_state.ensureRequiredPropertyStorage(rv);
-                    RequiredPropertyInfo info;
-                    info.propertyName = propertyData->name(rv);
-                    m_state.addPendingRequiredProperty(rv, propertyData, info);
-                }
-            }
+            propertyCache->forEachRequiredProperty(0, propertyCache->propertyCount(),
+                    [&](const QQmlPropertyData *propertyData) {
+                m_state.ensureRequiredPropertyStorage(rv);
+                RequiredPropertyInfo info;
+                info.propertyName = propertyData->name(rv);
+                m_state.addPendingRequiredProperty(rv, propertyData, info);
+            });
         } else {
             // we couldn't get a propertyCache from ensurePropertyCache
             // it is unclear what we can do in that case
@@ -1933,7 +1933,7 @@ QQmlError QQmlComponentPrivate::unsetRequiredPropertyToQQmlError(const RequiredP
     return  error;
 }
 
-#if QT_DEPRECATED_SINCE(6, 3)
+#if QT_DEPRECATED_SINCE(6, 3) && 0
 /*!
     \internal
 */

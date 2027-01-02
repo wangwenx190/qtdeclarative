@@ -2007,7 +2007,7 @@ function(_qt_internal_target_enable_qmlpreview target)
     _qt_internal_assign_to_qmlpreview_targets_folder(${preview_target})
 endfunction()
 
-function(_qt_internal_target_enable_qmlcachegen target qmlcachegen)
+function(_qt_internal_target_enable_qmlcachegen target qmlcachegen compiler_dependencies)
     set_target_properties(${target} PROPERTIES _qt_cachegen_set_up TRUE)
 
     get_target_property(target_binary_dir ${target} BINARY_DIR)
@@ -2067,6 +2067,7 @@ function(_qt_internal_target_enable_qmlcachegen target qmlcachegen)
         COMMAND_EXPAND_LISTS
         DEPENDS
             ${qmlcachegen}
+            ${compiler_dependencies}
             ${qmlcache_loader_list}
             $<TARGET_PROPERTY:${target},_qt_generated_qrc_files>
         VERBATIM
@@ -2333,11 +2334,18 @@ endfunction()
 # on it directly and regenerate when the compiler is rebuilt. (Changes to a tool's own sources do
 # relink the executable, so the existing dependency on it already covers that case.)
 function(_qt_internal_qml_get_tool_library_dependencies out_var)
-    set(dependencies "")
-    if(TARGET ${QT_CMAKE_EXPORT_NAMESPACE}::QmlCompiler)
-        list(APPEND dependencies "$<TARGET_FILE:${QT_CMAKE_EXPORT_NAMESPACE}::QmlCompiler>")
+    # The SDK configures Quick and its controls before declaring QmlCompiler.
+    # Resolve its presence at generation time, after all subdirectories ran.
+    set(compiler "${QT_CMAKE_EXPORT_NAMESPACE}::QmlCompiler")
+    # Native applications typically request Qml without QmlCompiler. Import
+    # its target from the very same SDK, without adding a link dependency.
+    if(NOT TARGET ${compiler} AND NOT QT_BUILDING_QT AND NOT CMAKE_CROSSCOMPILING
+            AND DEFINED ${QT_CMAKE_EXPORT_NAMESPACE}Qml_DIR)
+        find_package(${QT_CMAKE_EXPORT_NAMESPACE}QmlCompiler QUIET CONFIG
+            PATHS "${${QT_CMAKE_EXPORT_NAMESPACE}Qml_DIR}/../${QT_CMAKE_EXPORT_NAMESPACE}QmlCompiler"
+            NO_DEFAULT_PATH)
     endif()
-    set(${out_var} "${dependencies}" PARENT_SCOPE)
+    set(${out_var} "$<$<TARGET_EXISTS:${compiler}>:$<TARGET_FILE:${compiler}>>" PARENT_SCOPE)
 endfunction()
 
 # Compile Qml files (.qml) to C++ source files with QML type compiler (qmltc).
@@ -4048,7 +4056,8 @@ function(qt6_target_qml_sources target)
             # after we know there will be at least one file to compile.
             get_target_property(is_cachegen_set_up ${target} _qt_cachegen_set_up)
             if(NOT is_cachegen_set_up)
-                _qt_internal_target_enable_qmlcachegen(${target} ${qmlcachegen})
+                _qt_internal_target_enable_qmlcachegen(${target} ${qmlcachegen}
+                    "${qmlcachegen_lib_dependencies}")
             endif()
 
             # We ensured earlier that arg_PREFIX always ends with "/"

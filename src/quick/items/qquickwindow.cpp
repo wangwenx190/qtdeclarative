@@ -2246,8 +2246,10 @@ void QQuickWindowPrivate::updateDirtyNode(QQuickItem *item)
 
         QMatrix4x4 matrix;
 
-        if (itemPriv->x != 0. || itemPriv->y != 0.)
-            matrix.translate(itemPriv->x, itemPriv->y);
+        const qreal x = itemPriv->x;
+        const qreal y = itemPriv->y;
+        if (x != 0. || y != 0.)
+            matrix.translate(x, y);
 
         for (int ii = itemPriv->transforms.size() - 1; ii >= 0; --ii)
             itemPriv->transforms.at(ii)->applyTo(&matrix);
@@ -2263,6 +2265,12 @@ void QQuickWindowPrivate::updateDirtyNode(QQuickItem *item)
         }
 
         itemPriv->itemNode()->setMatrix(matrix);
+
+        // Pure transforms leave clip, effect, opacity and paint nodes intact.
+        constexpr quint32 transformsOnly = QQuickItemPrivate::TransformUpdateMask
+                & ~QQuickItemPrivate::Window;
+        if (!(dirty & ~transformsOnly))
+            return;
     }
 
     const bool clipEffectivelyChanged = dirty & (QQuickItemPrivate::Clip | QQuickItemPrivate::Window);

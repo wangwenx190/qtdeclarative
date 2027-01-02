@@ -118,6 +118,7 @@ void CodeWriter::writeGlobalHeader(OutputWrapper &code, const QString &sourcePat
     code.rawAppendToHeader(u"#ifndef %1_H"_s.arg(headerMacro));
     code.rawAppendToHeader(u"#define %1_H"_s.arg(headerMacro));
 
+    code.rawAppendToHeader(u"#include <bitset>");
     code.rawAppendToHeader(u"#include <QtCore/qproperty.h>");
     code.rawAppendToHeader(u"#include <QtCore/qobject.h>");
     code.rawAppendToHeader(u"#include <QtCore/qcoreapplication.h>");

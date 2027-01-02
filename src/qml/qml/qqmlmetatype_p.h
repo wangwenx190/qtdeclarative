@@ -271,6 +271,7 @@ public:
             const QQmlPrivate::RegisterSequentialContainer &sequenceRegistration);
     static void unregisterSequentialContainer(int id);
 
+    static void unregisterUnitCacheHook(const QQmlPrivate::RegisterQmlUnitCacheHook *hook);
     static int registerUnitCacheHook(const QQmlPrivate::RegisterQmlUnitCacheHook &hookRegistration);
     static void clearTypeRegistrations();
 

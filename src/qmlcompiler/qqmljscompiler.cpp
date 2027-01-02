@@ -527,20 +527,22 @@ template <typename WriteStr>
 static bool generateAotValidationCode(
         const WriteStr &writeStr, const LookupSignatures &lookupSignatures, bool noAotValidation)
 {
-    if (noAotValidation) {
-        if (!writeStr(skippedValidationCode))
-            return false;
-        return true;
-    }
+    if (noAotValidation || lookupSignatures.isEmpty())
+        return writeStr(skippedValidationCode);
 
     using namespace QQmlPrivate::AOTLookupValidation;
-    if (!writeStr("QQmlPrivate::AOTLookupValidation::LookupSignatures expectedLookupSignatures()\n"
-                  "{\n"
-                  "    using namespace Qt::StringLiterals;\n"
-                  "    using namespace QQmlPrivate::AOTLookupValidation;\n"
-                  "    return {\n")) {
+    if (!writeStr(R"(
+bool validateLookupSignatures(QQmlEngine *engine, QV4::CompiledData::CompilationUnit *cu)
+{
+    using namespace Qt::StringLiterals;
+    using namespace QQmlPrivate::AOTLookupValidation;
+    enum ValidationState { Pending, Failed, Succeeded };
+    static std::atomic<ValidationState> state{Pending};
+    const auto previous = state.load(std::memory_order_acquire);
+    if (previous != Pending)
+        return previous == Succeeded;
+)"))
         return false;
-    }
 
     const auto &signatures = lookupSignatures.asKeyValueRange();
     QList<std::pair<Lookup, Signature>> sorted{ signatures.begin(), signatures.end() };
@@ -552,40 +554,18 @@ static bool generateAotValidationCode(
         return lTypeString < rTypeString;
     });
 
+    // The generator already has the unique lookup keys. Emit checks in order,
+    // avoiding construction, hashing and traversal of another map at startup.
     for (const auto &[memberlookup, signature] : sorted) {
-        if (!writeStr("        { %1, %2 },\n"_L1
-                              .arg(lookupToString(memberlookup), signatureToString(signature))
-                              .toLatin1())) {
+        if (!writeStr("    if (!validateLookupSignature(engine, cu, %1, %2)) {\n"
+                      "        state.store(Failed, std::memory_order_release);\n"
+                      "        return false;\n"
+                      "    }\n"_L1.arg(lookupToString(memberlookup), signatureToString(signature))
+                              .toUtf8()))
             return false;
-        }
     }
-
-    if (!writeStr("    };\n}\n"))
-        return false;
-
-    const QString validateLookupSignatures = uR"(
-bool validateLookupSignatures(QQmlEngine *engine, QV4::CompiledData::CompilationUnit *cu)
-{
-    enum ValidationState { Pending, Failed, Succeeded };
-    static ValidationState state = Pending;
-    if (state == Failed)
-        return false;
-    if (state == Succeeded)
-        return true;
-    const auto &expectedSignatures = expectedLookupSignatures();
-    for (const auto &[lookup, expectedSignature] : expectedSignatures.asKeyValueRange()) {
-        if (!QQmlPrivate::AOTLookupValidation::validateLookupSignature(engine, cu, lookup, expectedSignature)) {
-            state = Failed;
-            return false;
-        }
-    }
-    state = Succeeded;
-    return true;
-}
-
-)"_s;
-
-    if (!writeStr(validateLookupSignatures.toUtf8()))
+    if (!writeStr("    state.store(Succeeded, std::memory_order_release);\n"
+                  "    return true;\n}\n\n"))
         return false;
 
     return true;
@@ -628,7 +608,7 @@ bool qSaveQmlJSUnitAsCpp(const QString &inputFileName, const QString &outputFile
         return false;
 
     if (!noAotValidation) {
-        if (!writeStr("#include <QtCore/qhash.h>\n"))
+        if (!writeStr("#include <atomic>\n"))
             return false;
     }
 
@@ -662,28 +642,37 @@ bool qSaveQmlJSUnitAsCpp(const QString &inputFileName, const QString &outputFile
                                     "extern const unsigned char qmlData alignas(16) [] = {\n")))
         return false;
 
-    unit.saveToDisk<uchar>([&writeStr](const uchar *begin, quint32 size) {
-        QByteArray hexifiedData;
-        {
-            QTextStream stream(&hexifiedData);
-            const uchar *end = begin + size;
-            stream << Qt::hex;
-            int col = 0;
-            for (const uchar *data = begin; data < end; ++data, ++col) {
-                if (data > begin)
-                    stream << ',';
-                if (col % 8 == 0) {
-                    stream << '\n';
-                    col = 0;
+    const bool written = unit.saveToDisk<uchar>([&](const uchar *begin, quint32 size) {
+        // Format the bytecode in bounded blocks instead of formatting each
+        // byte through QTextStream and retaining the entire expanded unit.
+        constexpr char hex[] = "0123456789abcdef";
+        constexpr quint32 blockSize = 4096;
+        char data[blockSize * 6];
+        while (size) {
+            const auto count = qMin(blockSize, size);
+            char *out = data;
+            for (quint32 i = 0; i < count; ++i) {
+                if ((i & 15) == 0)
+                    *out++ = '\n';
+                const uchar byte = *begin++;
+                // Most bytes in the header and offsets are zero or small integers.
+                if (byte >= 10) {
+                    *out++ = '0';
+                    *out++ = 'x';
+                    if (byte >= 16)
+                        *out++ = hex[byte >> 4];
                 }
-                stream << "0x" << *data;
+                *out++ = hex[byte & 15];
+                *out++ = ',';
             }
-            stream << '\n';
+            if (!writeStr(QByteArray::fromRawData(data, out - data)))
+                return false;
+            size -= count;
         }
-        return writeStr(hexifiedData);
+        return true;
     });
-
-
+    if (!written)
+        return false;
 
     if (!writeStr("};\n"))
         return false;
@@ -721,6 +710,15 @@ bool qSaveQmlJSUnitAsCpp(const QString &inputFileName, const QString &outputFile
         writeStr("{ 0, 0, nullptr, nullptr }");
         writeStr("};\n");
     }
+
+    // Define the descriptor next to its native functions. The final null
+    // entry terminates the sparse list and is not a bytecode function.
+    if (!writeStr("extern const QQmlPrivate::CachedQmlUnit unit = {\n"
+                  "    reinterpret_cast<const QV4::CompiledData::Unit *>(qmlData),\n"
+                  "    aotBuiltFunctions, &validateLookupSignatures,\n"
+                  "    sizeof(aotBuiltFunctions) / sizeof(aotBuiltFunctions[0]) - 1\n"
+                  "};\n"))
+        return false;
 
     if (!writeStr("}\n}\n"))
         return false;

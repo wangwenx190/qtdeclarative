@@ -439,6 +439,7 @@ struct Batch
         uploadedThisFrame = false;
         isRenderNode = false;
         needsPurge = false;
+        inPool = false;
         clipState.reset();
         blendConstant = QColor();
     }
@@ -458,6 +459,7 @@ struct Batch
     uint merged : 1;
     uint isRenderNode : 1;
     uint needsPurge : 1;
+    uint inPool : 1;
 
     mutable uint uploadedThisFrame : 1; // solely for debugging purposes
 

@@ -4,8 +4,12 @@
 
 #include "qqmljsloadergenerator_p.h"
 
+#include <QtQml/qqmlprivate.h>
 #include <QByteArray>
-#include <QRegularExpression>
+#include <QDir>
+#include <QMap>
+#include <QtCore/qhashfunctions.h>
+#include <QtCore/qmath.h>
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
@@ -85,7 +89,10 @@ static QString qtResourceNameForFile(const QString &fileName)
     QString name = fi.completeBaseName();
     if (name.isEmpty())
         name = fi.fileName();
-    name.replace(QRegularExpression(QLatin1String("[^a-zA-Z0-9_]")), QLatin1String("_"));
+    for (auto &c : name) {
+        if (!((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9')))
+            c = u'_';
+    }
     return name;
 }
 
@@ -97,66 +104,87 @@ bool qQmlJSGenerateLoader(const QStringList &compiledFiles, const QString &outpu
     {
         QTextStream stream(&generatedLoaderCode);
         stream << "#include <QtQml/qqmlprivate.h>\n";
-        stream << "#include <QtCore/qdir.h>\n";
-        stream << "#include <QtCore/qurl.h>\n";
-        stream << "#include <QtCore/qhash.h>\n";
-        stream << "#include <QtCore/qstring.h>\n";
-        stream << "\n";
-
+        stream << "#include <QtCore/qstring.h>\n\n";
         stream << "namespace QmlCacheGeneratedCode {\n";
-        for (int i = 0; i < compiledFiles.size(); ++i) {
-            const QString compiledFile = compiledFiles.at(i);
-            const QString ns = qQmlJSSymbolNamespaceForPath(compiledFile);
-            stream << "namespace " << ns << " { \n";
-            stream << "    extern bool validateLookupSignatures(QQmlEngine *engine, QV4::CompiledData::CompilationUnit *cu);\n";
-            stream << "    extern const unsigned char qmlData[];\n";
-            stream << "    extern const QQmlPrivate::AOTCompiledFunction aotBuiltFunctions[];\n";
-            stream << "    const QQmlPrivate::CachedQmlUnit unit = {\n";
-            stream << "        reinterpret_cast<const QV4::CompiledData::Unit*>(&qmlData), &aotBuiltFunctions[0], &validateLookupSignatures\n";
-            stream << "    };\n";
-            stream << "}\n";
+        QMap<QString, QMap<QString, QString>> directories;
+        for (const QString &source : compiledFiles) {
+            QString path = QDir::cleanPath(source);
+            if (!path.startsWith(u'/'))
+                path.prepend(u'/');
+            const auto split = path.lastIndexOf(u'/') + 1;
+            const QString symbol = qQmlJSSymbolNamespaceForPath(source);
+            directories[path.left(split)].insert(path.sliced(split), symbol);
+            stream << "namespace " << symbol
+                   << " { extern const QQmlPrivate::CachedQmlUnit unit; }\n";
         }
-
-        stream << "\n}\n";
-        stream << "namespace {\n";
-
-        stream << "struct Registry {\n";
-        stream << "    Registry();\n";
-        stream << "    ~Registry();\n";
-        stream << "    QHash<QString, const QQmlPrivate::CachedQmlUnit*> resourcePathToCachedUnit;\n";
-        stream << "    static const QQmlPrivate::CachedQmlUnit *lookupCachedUnit(const QUrl &url);\n";
-        stream << "};\n\n";
-        stream << "Q_GLOBAL_STATIC(Registry, unitRegistry)\n";
-        stream << "\n\n";
-
-        stream << "Registry::Registry() {\n";
-
-        for (int i = 0; i < compiledFiles.size(); ++i) {
-            const QString qrcFile = compiledFiles.at(i);
-            const QString ns = qQmlJSSymbolNamespaceForPath(qrcFile);
-            stream << "    resourcePathToCachedUnit.insert(QStringLiteral(\"" << qrcFile << "\"), &QmlCacheGeneratedCode::" << ns << "::unit);\n";
+        stream << "}\nnamespace {\n";
+        auto escape = [](QStringView value) {
+            QString literal;
+            for (QChar c : value) {
+                if (c.unicode() < 32 || c.unicode() >= 127 || c == u'\\' || c == u'"')
+                    literal += QStringLiteral("\\x%1\" u\"").arg(uint(c.unicode()), 4, 16, QLatin1Char('0'));
+                else
+                    literal += c;
+            }
+            return literal;
+        };
+        // Small directories use binary search. Larger ones get an immutable
+        // index, built here so registration still costs one call per directory.
+        auto indexSize = [](qsizetype count) -> uint {
+            return count < 8 ? 0 : qNextPowerOfTwo(uint(count) * 2 - 1);
+        };
+        int id = 0;
+        for (auto it = directories.cbegin(); it != directories.cend(); ++it) {
+            const auto &files = it.value();
+            if (const uint size = indexSize(files.size())) {
+                QList<uint> table(size, 0);
+                uint index = 0;
+                for (auto file = files.cbegin(); file != files.cend(); ++file) {
+                    uint bucket = QQmlPrivate::RegisterQmlUnitCacheHook::fileHash(file.key()) & (size - 1);
+                    while (table.at(bucket))
+                        bucket = (bucket + 1) & (size - 1);
+                    table[bucket] = ++index;
+                }
+                stream << "static constexpr unsigned index_" << id << "[] = {";
+                for (uint entry : std::as_const(table))
+                    stream << entry << ',';
+                stream << "};\n";
+            }
+            stream << "static constexpr QQmlPrivate::QmlUnitCacheEntry files_" << id++ << "[] = {\n";
+            for (auto file = files.cbegin(); file != files.cend(); ++file) {
+                stream << "    {u\"" << escape(file.key()) << "\", &QmlCacheGeneratedCode::"
+                       << file.value() << "::unit},\n";
+            }
+            stream << "};\n";
         }
-
-        stream << "    QQmlPrivate::RegisterQmlUnitCacheHook registration;\n";
-        stream << "    registration.structVersion = 0;\n";
-        stream << "    registration.lookupCachedQmlUnit = &lookupCachedUnit;\n";
-        stream << "    QQmlPrivate::qmlregister(QQmlPrivate::QmlUnitCacheHookRegistration, &registration);\n";
-
-        stream << "}\n\n";
-        stream << "Registry::~Registry() {\n";
-        stream << "    QQmlPrivate::qmlunregister(QQmlPrivate::QmlUnitCacheHookRegistration, quintptr(&lookupCachedUnit));\n";
-        stream << "}\n\n";
-
-        stream << "const QQmlPrivate::CachedQmlUnit *Registry::lookupCachedUnit(const QUrl &url) {\n";
-        stream << "    if (url.scheme() != QLatin1String(\"qrc\"))\n";
-        stream << "        return nullptr;\n";
-        stream << "    QString resourcePath = QDir::cleanPath(url.path());\n";
-        stream << "    if (resourcePath.isEmpty())\n";
-        stream << "        return nullptr;\n";
-        stream << "    if (!resourcePath.startsWith(QLatin1Char('/')))\n";
-        stream << "        resourcePath.prepend(QLatin1Char('/'));\n";
-        stream << "    return unitRegistry()->resourcePathToCachedUnit.value(resourcePath, nullptr);\n";
-        stream << "}\n";
+        if (!directories.isEmpty()) {
+            stream << "Q_CONSTINIT static QQmlPrivate::RegisterQmlUnitCacheHook directories[] = {\n";
+            id = 0;
+            for (auto it = directories.cbegin(); it != directories.cend(); ++it) {
+                const uint size = indexSize(it.value().size());
+                stream << "    {" << (size ? 3 : 2) << ", " << qt_hash(it.key())
+                       << "u, u\"" << escape(it.key()) << "\", files_" << id << ", "
+                       << it.value().size();
+                if (size)
+                    stream << ", index_" << id << ", " << size - 1;
+                stream << "},\n";
+                ++id;
+            }
+            stream << "};\n"
+                      "struct Registry {\n"
+                      "    Registry() {\n"
+                      "        for (auto &dir : directories)\n"
+                      "            QQmlPrivate::qmlregister(QQmlPrivate::QmlUnitCacheHookRegistration, &dir);\n"
+                      "    }\n"
+                      "    ~Registry() {\n"
+                      "        for (auto &dir : directories)\n"
+                      "            QQmlPrivate::qmlunregister(QQmlPrivate::QmlUnitCacheHookRegistration, quintptr(&dir));\n"
+                      "    }\n"
+                      "};\n"
+                      "Q_GLOBAL_STATIC(Registry, unitRegistry)\n";
+        } else {
+            stream << "static void unitRegistry() {}\n";
+        }
         stream << "}\n";
 
         for (const QString &mapping: resourceFileMappings) {

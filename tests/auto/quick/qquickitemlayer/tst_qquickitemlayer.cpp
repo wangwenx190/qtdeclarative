@@ -23,6 +23,14 @@
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QtGui/qpa/qplatformintegration.h>
 
+// The QML scenes specify logical coordinates. Read the center of each
+// requested pixel from the native framebuffer without scaling or filtering it.
+static QRgb scenePixel(const QImage &image, int x, int y)
+{
+    const qreal dpr = image.devicePixelRatio();
+    return image.pixel(int((x + 0.5) * dpr), int((y + 0.5) * dpr));
+}
+
 class tst_QQuickItemLayer: public QQmlDataTest
 {
     Q_OBJECT
@@ -293,8 +301,8 @@ void tst_QQuickItemLayer::layerZOrder()
 
     QImage fb = view.grabWindow();
 
-    QCOMPARE(fb.pixel(50, 50), qRgb(0, 0, 0xff));
-    QCOMPARE(fb.pixel(150, 150), qRgb(0, 0xff, 00));
+    QCOMPARE(scenePixel(fb, 50, 50), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 150, 150), qRgb(0, 0xff, 00));
 
 }
 
@@ -330,10 +338,10 @@ void tst_QQuickItemLayer::changeZOrder()
 
     QImage fb = view.grabWindow();
 
-    QRgb topLeft = fb.pixel(50, 50);
-    QRgb topRight = fb.pixel(150, 50);
-    QRgb bottomLeft = fb.pixel(50, 150);
-    QRgb bottomRight = fb.pixel(150, 150);
+    QRgb topLeft = scenePixel(fb, 50, 50);
+    QRgb topRight = scenePixel(fb, 150, 50);
+    QRgb bottomLeft = scenePixel(fb, 50, 150);
+    QRgb bottomRight = scenePixel(fb, 150, 150);
 
     QCOMPARE(bottomLeft, qRgb(0, 0, 0xff));
 
@@ -423,10 +431,10 @@ void tst_QQuickItemLayer::itemEffect()
 
     QImage fb = runTest("ItemEffect.qml");
     QVERIFY(!fb.size().isEmpty());
-    QCOMPARE(fb.pixel(0, 0), qRgb(0xff, 0, 0));
-    QCOMPARE(fb.pixel(199, 0), qRgb(0xff, 0, 0));
-    QCOMPARE(fb.pixel(0, 199), qRgb(0, 0, 0xff));
-    QCOMPARE(fb.pixel(199, 199), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 0, 0), qRgb(0xff, 0, 0));
+    QCOMPARE(scenePixel(fb, 199, 0), qRgb(0xff, 0, 0));
+    QCOMPARE(scenePixel(fb, 0, 199), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 199, 199), qRgb(0, 0, 0xff));
 }
 
 void tst_QQuickItemLayer::rectangleEffect()
@@ -436,15 +444,15 @@ void tst_QQuickItemLayer::rectangleEffect()
 
     QImage fb = runTest("RectangleEffect.qml");
     QVERIFY(!fb.size().isEmpty());
-    QCOMPARE(fb.pixel(0, 0), qRgb(0, 0xff, 0));
-    QCOMPARE(fb.pixel(199, 0), qRgb(0, 0xff, 0));
-    QCOMPARE(fb.pixel(0, 199), qRgb(0, 0xff, 0));
-    QCOMPARE(fb.pixel(199, 199), qRgb(0, 0xff, 0));
+    QCOMPARE(scenePixel(fb, 0, 0), qRgb(0, 0xff, 0));
+    QCOMPARE(scenePixel(fb, 199, 0), qRgb(0, 0xff, 0));
+    QCOMPARE(scenePixel(fb, 0, 199), qRgb(0, 0xff, 0));
+    QCOMPARE(scenePixel(fb, 199, 199), qRgb(0, 0xff, 0));
 
-    QCOMPARE(fb.pixel(100, 0), qRgb(0, 0, 0xff));
-    QCOMPARE(fb.pixel(199, 100), qRgb(0, 0, 0xff));
-    QCOMPARE(fb.pixel(100, 199), qRgb(0, 0, 0xff));
-    QCOMPARE(fb.pixel(0, 100), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 100, 0), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 199, 100), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 100, 199), qRgb(0, 0, 0xff));
+    QCOMPARE(scenePixel(fb, 0, 100), qRgb(0, 0, 0xff));
 }
 
 void tst_QQuickItemLayer::textureMirroring_data()
@@ -647,31 +655,31 @@ void tst_QQuickItemLayer::mirroringCheck(int mirroring, int x, bool shouldMirror
     if (shouldMirror) {
         switch (mirroring) {
         case 0: { // No mirroring -> Visually Y gets swapped, X is default
-            QCOMPARE(fb.pixel(x + offset, offset), qRgb(0, 0xff, 0));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset), qRgb(0, 0, 0xff));
-            QCOMPARE(fb.pixel(x + offset, offset + spacing), qRgb(0, 0, 0));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset + spacing), qRgb(0xff, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset, offset), qRgb(0, 0xff, 0));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset), qRgb(0, 0, 0xff));
+            QCOMPARE(scenePixel(fb, x + offset, offset + spacing), qRgb(0, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset + spacing), qRgb(0xff, 0, 0));
             break;
         }
         case 1: { // Horizontal mirroring -> Visually both X and Y get swapped, as neither is default
-            QCOMPARE(fb.pixel(x + offset, offset), qRgb(0, 0, 0xff));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset), qRgb(0, 0xff, 0));
-            QCOMPARE(fb.pixel(x + offset, offset + spacing), qRgb(0xff, 0, 0));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset + spacing), qRgb(0, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset, offset), qRgb(0, 0, 0xff));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset), qRgb(0, 0xff, 0));
+            QCOMPARE(scenePixel(fb, x + offset, offset + spacing), qRgb(0xff, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset + spacing), qRgb(0, 0, 0));
             break;
         }
         case 2: { // Vertical mirroring -> The default case, nothing gets swapped
-            QCOMPARE(fb.pixel(x + offset, offset), qRgb(0, 0, 0));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset), qRgb(0xff, 0, 0));
-            QCOMPARE(fb.pixel(x + offset, offset + spacing), qRgb(0, 0xff, 0));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset + spacing), qRgb(0, 0, 0xff));
+            QCOMPARE(scenePixel(fb, x + offset, offset), qRgb(0, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset), qRgb(0xff, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset, offset + spacing), qRgb(0, 0xff, 0));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset + spacing), qRgb(0, 0, 0xff));
             break;
         }
         case 3: { // Both axes mirrored -> Visually X gets swapped, Y is default
-            QCOMPARE(fb.pixel(x + offset, offset), qRgb(0xff, 0, 0));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset), qRgb(0, 0, 0));
-            QCOMPARE(fb.pixel(x + offset, offset + spacing), qRgb(0, 0, 0xff));
-            QCOMPARE(fb.pixel(x + offset + spacing, offset + spacing), qRgb(0, 0xff, 0));
+            QCOMPARE(scenePixel(fb, x + offset, offset), qRgb(0xff, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset), qRgb(0, 0, 0));
+            QCOMPARE(scenePixel(fb, x + offset, offset + spacing), qRgb(0, 0, 0xff));
+            QCOMPARE(scenePixel(fb, x + offset + spacing, offset + spacing), qRgb(0, 0xff, 0));
             break;
         }
         default:
@@ -679,10 +687,10 @@ void tst_QQuickItemLayer::mirroringCheck(int mirroring, int x, bool shouldMirror
             break;
         }
     } else {
-        QCOMPARE(fb.pixel(x + offset, offset), qRgb(0, 0, 0));
-        QCOMPARE(fb.pixel(x + offset + spacing, offset), qRgb(0xff, 0, 0));
-        QCOMPARE(fb.pixel(x + offset, offset + spacing), qRgb(0, 0xff, 0));
-        QCOMPARE(fb.pixel(x + offset + spacing, offset + spacing), qRgb(0, 0, 0xff));
+        QCOMPARE(scenePixel(fb, x + offset, offset), qRgb(0, 0, 0));
+        QCOMPARE(scenePixel(fb, x + offset + spacing, offset), qRgb(0xff, 0, 0));
+        QCOMPARE(scenePixel(fb, x + offset, offset + spacing), qRgb(0, 0xff, 0));
+        QCOMPARE(scenePixel(fb, x + offset + spacing, offset + spacing), qRgb(0, 0, 0xff));
     }
 }
 

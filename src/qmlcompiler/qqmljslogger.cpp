@@ -284,12 +284,17 @@ void QQmlJSLogger::registerCategory(const QQmlJS::LoggerCategory &category)
 
 static bool isMsgTypeLess(QtMsgType a, QtMsgType b)
 {
-    static QHash<QtMsgType, int> level = { { QtDebugMsg, 0 },
-                                           { QtInfoMsg, 1 },
-                                           { QtWarningMsg, 2 },
-                                           { QtCriticalMsg, 3 },
-                                           { QtFatalMsg, 4 } };
-    return level[a] < level[b];
+    constexpr auto rank = [](QtMsgType type) {
+        switch (type) {
+        case QtDebugMsg: return 0;
+        case QtInfoMsg: return 1;
+        case QtWarningMsg: return 2;
+        case QtCriticalMsg: return 3;
+        case QtFatalMsg: return 4;
+        }
+        Q_UNREACHABLE_RETURN(0);
+    };
+    return rank(a) < rank(b);
 }
 
 void QQmlJSLogger::log(Message &&diagMsg, bool showContext, bool showFileName)

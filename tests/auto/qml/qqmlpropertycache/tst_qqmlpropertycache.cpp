@@ -10,6 +10,7 @@
 #include <private/qqmlcontextdata_p.h>
 #include <private/qqmldata_p.h>
 #include <private/qqmlpropertycachecreator_p.h>
+#include <private/qqmlpropertycachemethodarguments_p.h>
 #include <QCryptographicHash>
 #include <QtQuickTestUtils/private/qmlutils_p.h>
 
@@ -22,6 +23,7 @@ public:
 private slots:
     void properties();
     void propertiesDerived();
+    void requiredPropertyIndices();
     void revisionedProperties();
     void methods();
     void methodsDerived();
@@ -261,6 +263,47 @@ void tst_qqmlpropertycache::properties()
 
     QVERIFY((data = cacheProperty(cache, "propertyD")));
     QCOMPARE(data->coreIndex(), metaObject->indexOfProperty("propertyD"));
+}
+
+class RequiredBase : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(int inherited MEMBER inherited REQUIRED)
+    Q_PROPERTY(int optional MEMBER optional)
+    int inherited = 0;
+    int optional = 0;
+};
+
+class RequiredDerived : public RequiredBase
+{
+    Q_OBJECT
+    Q_PROPERTY(int local MEMBER local REQUIRED)
+    int local = 0;
+};
+
+void tst_qqmlpropertycache::requiredPropertyIndices()
+{
+    const auto *base = &RequiredBase::staticMetaObject;
+    const auto *derived = &RequiredDerived::staticMetaObject;
+    const auto parent = QQmlPropertyCache::createStandalone(base);
+    const auto cache = parent->copyAndAppend(derived, QTypeRevision());
+    const int inherited = base->indexOfProperty("inherited");
+    const int local = derived->indexOfProperty("local");
+    const auto indices = [](const auto &layer, int first, int end) {
+        QList<int> found;
+        layer->forEachRequiredProperty(first, end, [&](const QQmlPropertyData *property) {
+            found.append(property->coreIndex());
+        });
+        return found;
+    };
+    QVERIFY(cache->hasRequiredProperties());
+    QCOMPARE(indices(cache, 0, cache->propertyCount()), QList<int>({ inherited, local }));
+    QCOMPARE(indices(cache, 0, local), QList<int>({ inherited }));
+    QCOMPARE(indices(cache, local, local + 1), QList<int>({ local }));
+    const auto rebased = cache->rebased(cache);
+    QCOMPARE(indices(rebased, 0, rebased->propertyCount()), QList<int>({ inherited, local, local + 1 }));
+    cache->invalidate(derived);
+    QCOMPARE(indices(cache, 0, cache->propertyCount()), QList<int>({ inherited, local }));
 }
 
 void tst_qqmlpropertycache::propertiesDerived()
@@ -1382,6 +1425,9 @@ void tst_qqmlpropertycache::rebaseOntoLargerParent()
     QCOMPARE(own->notifyIndex(), ownBefore->notifyIndex() + deltaSignal);
     QCOMPARE(ownSignal->coreIndex(), ownSignalBefore->coreIndex() + deltaMethod);
     QCOMPARE(ownMethod->coreIndex(), ownMethodBefore->coreIndex() + deltaMethod);
+    QVERIFY(ownMethod->arguments());
+    QVERIFY(ownMethod->arguments() != ownMethodBefore->arguments());
+    QCOMPARE(ownMethod->arguments()->types[0], ownMethodBefore->arguments()->types[0]);
 
     // The (shifted) notify index still resolves to a signal — the property's own change signal.
     const QQmlPropertyData *notify = rebased->signal(own->notifyIndex());

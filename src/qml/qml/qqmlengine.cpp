@@ -1426,13 +1426,7 @@ QString QQmlEnginePrivate::offlineStorageDatabaseDirectory() const
 
 static bool hasRequiredProperties(const QQmlPropertyCache::ConstPtr &propertyCache)
 {
-    bool requiredPropertiesFound = false;
-    // we don't expect to find any, so the loop has no early termination check
-    if (propertyCache) {
-        for (int idx = 0, count = propertyCache->propertyCount(); idx < count; ++idx)
-            requiredPropertiesFound |= propertyCache->property(idx)->isRequired();
-    }
-    return requiredPropertiesFound;
+    return propertyCache && propertyCache->hasRequiredProperties();
 }
 
 template<>

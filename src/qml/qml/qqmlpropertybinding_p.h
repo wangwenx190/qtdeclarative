@@ -295,7 +295,8 @@ static_assert(sizeof(QQmlPropertyBinding) == sizeof(QPropertyBindingPrivate)); /
 template<typename T>
 bool compareAndAssign(void *dataPtr, const void *result)
 {
-    if (*static_cast<const T *>(result) == *static_cast<const T *>(dataPtr))
+    if (QtPrivate::propertyValuesEqual(*static_cast<const T *>(result),
+                                       *static_cast<const T *>(dataPtr)))
         return false;
     *static_cast<T *>(dataPtr) = *static_cast<const T *>(result);
     return true;
@@ -435,19 +436,13 @@ bool QQmlPropertyBinding::evaluate(QMetaType metaType, void *dataPtr)
     case QMetaType::Double:
         if (result->isNumber()) {
             double d = result->asDouble();
-            if (d == *static_cast<double *>(dataPtr))
-                return false;
-            *static_cast<double *>(dataPtr) = d;
-            return true;
+            return compareAndAssign<double>(dataPtr, &d);
         }
         break;
     case QMetaType::Float:
         if (result->isNumber()) {
             float d = float(result->asDouble());
-            if (d == *static_cast<float *>(dataPtr))
-                return false;
-            *static_cast<float *>(dataPtr) = d;
-            return true;
+            return compareAndAssign<float>(dataPtr, &d);
         }
         break;
     case QMetaType::QString:

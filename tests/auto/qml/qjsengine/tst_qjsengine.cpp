@@ -175,6 +175,7 @@ private slots:
     void builtinFunctionNames();
     void evaluate_data();
     void evaluate();
+    void constantConditions();
     void errorMessage_QT679();
     void valueConversion_basic();
     void valueConversion_QVariant();
@@ -200,6 +201,7 @@ private slots:
     void jsForInStatement_mutateWhileIterating();
     void jsForInStatement_arrays();
     void jsForInStatement_constant();
+    void numericConstantExpressions();
     void with_constant();
     void stringObjects();
     void jsStringPrototypeReplaceBugs();
@@ -368,6 +370,8 @@ private slots:
     void arrayJoinRecursionCheck();
     void arrayIncludesWithLargeArray();
     void printCircularArray();
+    void floatingTypedArraySearch();
+    void sharedTypedArray();
     void typedArraySet();
     void dataViewCtor();
 
@@ -396,6 +400,7 @@ private slots:
     void callWithSpreadOnElement();
     void spreadNoOverflow();
 
+    void immediateComparisons();
     void symbolToVariant();
 
     void garbageCollectedObjectMethodBase();
@@ -1892,6 +1897,22 @@ void tst_QJSEngine::evaluate_data()
     QTest::newRow("object-literal") << QString("var a = {\"0\":\"#\",\"2\":\"#\",\"5\":\"#\",\"8\":\"#\",\"6\":\"#\",\"12\":\"#\",\"13\":\"#\",\"16\":\"#\",\"18\":\"#\",\"39\":\"#\",\"40\":\"#\"}") << 1 << false << -1;
 }
 
+void tst_QJSEngine::constantConditions()
+{
+    QJSEngine engine;
+    const auto result = engine.evaluate(QStringLiteral(R"(
+        let n = 0;
+        if (!(3 * 7 !== 21)) ++n;
+        if ((1 < 2) === (2 > 3)) ++n;
+        if (!null) n += 2;
+        if (-0) n += 10;
+        do { n += 4; } while (3 - 3);
+        (n === 7 ? n : missingFunction())
+    )"));
+    QVERIFY2(!result.isError(), qPrintable(result.toString()));
+    QCOMPARE(result.toInt(), 7);
+}
+
 void tst_QJSEngine::evaluate()
 {
     QFETCH(QString, code);
@@ -3067,6 +3088,26 @@ void tst_QJSEngine::jsForInStatement_arrays()
         QCOMPARE(lst.at(3), QString::fromLatin1("2"));
         QCOMPARE(lst.at(4), QString::fromLatin1("bar"));
     }
+}
+
+void tst_QJSEngine::numericConstantExpressions()
+{
+    QJSEngine engine;
+    const auto value = engine.evaluate(QStringLiteral(R"JS(
+        (function (n) {
+            if (!(3 * 2 >= 6) || (4 + 5) !== 9) return false;
+            return (1 << (30 + 1)) === -2147483648
+                && (-1 >>> 0) === 4294967295
+                && (-8 >> 33) === -4
+                && (7 << (n + 1)) === 56
+                && ((19 << (1 + 2)) % 97) === 55
+                && (1 / (-4 % 2)) === -Infinity
+                && (3.5 % 2) === 1.5
+                && isNaN(9 % 0)
+                && (3 < n + 2);
+        })(2)
+    )JS"));
+    QVERIFY2(value.isBool() && value.toBool(), qPrintable(value.toString()));
 }
 
 void tst_QJSEngine::jsForInStatement_constant()
@@ -6126,6 +6167,82 @@ JSON.stringify([], v3);
     QCOMPARE(value.toString(), QLatin1String("RangeError: Invalid array length."));
 }
 
+void tst_QJSEngine::floatingTypedArraySearch()
+{
+    QJSEngine engine;
+    const auto result = engine.evaluate(QStringLiteral(R"JS(
+        (function() {
+            for (const T of [Float32Array, Float64Array]) {
+                for (let n = 1; n <= 99; ++n) {
+                    const a = new T(n + 2);
+                    a.fill(NaN);
+                    const v = a.subarray(1, n + 1);
+                    v.fill(2);
+                    if (v.includes(NaN) || v.indexOf(2, n) !== -1)
+                        return "outside view";
+                    for (let i = 0; i < n; ++i) {
+                        v[i] = NaN;
+                        if (!v.includes(NaN) || v.includes(NaN, i + 1) || v.indexOf(NaN) !== -1)
+                            return "NaN " + i;
+                        v[i] = -0;
+                        if (v.indexOf(0) !== i || v.indexOf(0, i + 1) !== -1)
+                            return "signed zero " + i;
+                        v[i] = 2;
+                    }
+                    v[n - 1] = 5;
+                    v[n >> 1] = 5;
+                    if (v.indexOf(5) !== (n >> 1))
+                        return "first match";
+                    v.fill(Infinity);
+                    if (v.indexOf(Infinity) !== 0 || v.indexOf(Infinity, -1) !== n - 1
+                        || v.includes(Number.MAX_VALUE))
+                        return "infinity";
+                    v.fill(0.1);
+                    if (v.includes(0.1) !== (T === Float64Array))
+                        return "rounding";
+                }
+            }
+            return "ok";
+        })()
+    )JS"));
+    QCOMPARE(result.toString(), QStringLiteral("ok"));
+}
+
+void tst_QJSEngine::sharedTypedArray()
+{
+    QJSEngine engine;
+    const auto result = engine.evaluate(QStringLiteral(R"JS(
+        (function() {
+            for (const T of [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array,
+                             Uint32Array, Uint8ClampedArray, Float32Array, Float64Array]) {
+                const b = new SharedArrayBuffer(8 * T.BYTES_PER_ELEMENT);
+                const a = new T(b), v = new T(b, T.BYTES_PER_ELEMENT, 4);
+                if (a.buffer !== b || a.length !== 8 || v.length !== 4) return "view";
+                v.fill(42, 1);
+                if (!a.includes(42) || a.indexOf(42) !== 2) return "fill";
+                const sub = v.subarray(1, 3);
+                sub.set([1, 2]);
+                v.set(sub, 2);
+                if (a[3] !== 1 || a[4] !== 2 || sub.buffer !== b) return "overlap";
+                const copy = new T(v);
+                if (copy.buffer === b || copy[3] !== 2) return "copy";
+                try { new T(b, 0, -1); return "negative length"; } catch (e) {
+                    if (!(e instanceof RangeError)) throw e;
+                }
+            }
+            const b = new SharedArrayBuffer(16);
+            const a = new Int32Array(b, 4);
+            Atomics.store(a, 1, 17);
+            if (Atomics.add(a, 1, 2) !== 17 || Atomics.load(new Int32Array(b), 2) !== 19)
+                return "atomic offset";
+            if (new Float32Array(a)[1] !== 19 || new Int32Array(new Float32Array([3.75]))[0] !== 3)
+                return "numeric conversion";
+            return "ok";
+        })()
+    )JS"));
+    QCOMPARE(result.toString(), QStringLiteral("ok"));
+}
+
 void tst_QJSEngine::typedArraySet()
 {
     QJSEngine engine;
@@ -6807,6 +6924,35 @@ void tst_QJSEngine::spreadNoOverflow()
     const QJSValue result = engine.evaluate(program);
     QVERIFY(result.isError());
     QCOMPARE(result.errorType(), QJSValue::RangeError);
+}
+
+void tst_QJSEngine::immediateComparisons()
+{
+    QJSEngine engine;
+    const auto value = engine.evaluate(QStringLiteral(R"JS(
+        (function() {
+            function test(x) {
+                return [x == 7, 7 != x, x == null, null != x, x === 7].join();
+            }
+            for (let i = 0; i < 100; ++i) {
+                if (test(7) !== "true,false,false,true,true"
+                        || test("7") !== "true,false,false,true,false"
+                        || test(Symbol()) !== "false,true,false,true,false"
+                        || test(undefined) !== "false,true,true,false,false"
+                        || test(null) !== "false,true,true,false,false")
+                    return false;
+                try {
+                    test({ valueOf() { throw 123; } });
+                    return false;
+                } catch (e) {
+                    if (e !== 123)
+                        return false;
+                }
+            }
+            return true;
+        })()
+    )JS"));
+    QVERIFY2(value.isBool() && value.toBool(), qPrintable(value.toString()));
 }
 
 void tst_QJSEngine::symbolToVariant()

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
 
 #include <qtest.h>
+#include <QtTest/qsignalspy.h>
 
 #include <QAnimationDriver>
 
@@ -219,7 +220,16 @@ void tst_RenderControl::renderAndReadBackWithRhi()
 
     QSize currentSize = size;
 
+    QQuickItem probe(quickWindow->contentItem());
     for (int frame = 0; frame < 100; ++frame) {
+        if (frame == 1) {
+            // The first sync cleared the dirty list. A single position change
+            // must schedule exactly one update, including on first insertion.
+            QSignalSpy changed(renderControl.data(), &QQuickRenderControl::sceneChanged);
+            probe.setX(5);
+            QCOMPARE(changed.size(), 1);
+        }
+
         // QTBUG-88761 - change the render target size at some point and verify the renderer continues to function
         if (frame == 80) {
             currentSize -= QSize(2, 2); // small enough change to not bother the pixel verification checks

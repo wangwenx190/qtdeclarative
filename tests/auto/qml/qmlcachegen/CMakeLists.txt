@@ -147,6 +147,8 @@ set(qmake_immediate_qml_files
     "data/ternaryObjectLiteral.qml"
     "data/utils.mjs"
     "data/versionchecks.qml"
+    "data/typedLookup.qml"
+    "data/mixedLookup.qml"
     "data/scriptstring.qml"
 )
 

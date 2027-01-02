@@ -396,20 +396,20 @@ void tst_qqmlcomponent::qmlCreateObjectClean()
 
 void tst_qqmlcomponent::qmlCreateObjectDirty()
 {
+    // The typed createObject overload rejects a string as a parent.
+    QList<QQmlError> errors;
     QQmlEngine engine;
     engine.setOutputWarningsToStandardError(false);
-    QObject::connect(&engine, &QQmlEngine::warnings, this, [](const QList<QQmlError> &warnings) {
-        QCOMPARE(warnings.size(), 1);
-        QCOMPARE(warnings[0].description(),
-                "QML Component: Unsuitable arguments passed to createObject(). The first argument "
-                "should be a QObject* or null, and the second argument should be a JavaScript "
-                "object or a QVariantMap");
-    });
+    QObject::connect(&engine, &QQmlEngine::warnings, this,
+                     [&errors](const auto &warnings) { errors.append(warnings); });
     QQmlComponent component(&engine, testFileUrl("createObjectDirty.qml"));
     QVERIFY2(component.errorString().isEmpty(), component.errorString().toUtf8());
     QScopedPointer<QObject> object(component.create());
     QVERIFY(!object.isNull());
-    QVERIFY(qvariant_cast<QObject *>(object->property("a")) != nullptr);
+    QCOMPARE(errors.size(), 1);
+    QCOMPARE(errors.first().description(),
+             QStringLiteral("TypeError: Passing incompatible arguments to C++ functions from JavaScript is not allowed."));
+    QVERIFY(!qvariant_cast<QObject *>(object->property("a")));
 }
 
 void tst_qqmlcomponent::qmlCreateParentReference()
@@ -1794,13 +1794,9 @@ void tst_qqmlcomponent::removeBinding()
     QQmlComponent c(&e, url);
     QVERIFY2(c.isReady(), qPrintable(c.errorString()));
 
-    QTest::ignoreMessage(
-        QtWarningMsg,
-        qPrintable(url.toString() + QStringLiteral(":7:27: QML Component: Unsuitable arguments "
-                                                   "passed to createObject(). The first argument "
-                                                   "should be a QObject* or null, and the second "
-                                                   "argument should be a JavaScript object or a "
-                                                   "QVariantMap")));
+    QTest::ignoreMessage(QtWarningMsg, qPrintable(
+            QStringLiteral("expression for result2@") + url.toString() + QStringLiteral(":28")));
+    QTest::ignoreMessage(QtWarningMsg, "Too many arguments, ignoring 1");
     QScopedPointer<QObject> o(c.create());
     QVERIFY(!o.isNull());
     QCOMPARE(o->property("result"), QStringLiteral("42"));

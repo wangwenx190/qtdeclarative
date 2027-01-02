@@ -870,12 +870,32 @@ namespace QQmlPrivate
         const QV4::CompiledData::Unit *qmlData;
         const AOTCompiledFunction *aotCompiledFunctions;
         QV4::CompiledData::LookupValidationFn validateLookupSignatures = nullptr;
+        quint32 nativeFunctionCount = 0;
     };
 
     typedef const CachedQmlUnit *(*QmlUnitCacheLookupFunction)(const QUrl &url);
+    struct QmlUnitCacheEntry {
+        QStringView fileName;
+        const CachedQmlUnit *unit;
+    };
+    // Generated directories and entries live until the module unregisters.
     struct RegisterQmlUnitCacheHook {
         int structVersion;
-        QmlUnitCacheLookupFunction lookupCachedQmlUnit;
+        uint directoryHash;
+        QStringView directory;
+        const QmlUnitCacheEntry *entries;
+        qsizetype count;
+        // Version 3 adds a generated open-addressed table of 1-based indices.
+        const uint *fileIndex = nullptr;
+        uint indexMask = 0;
+
+        static uint fileHash(QStringView name)
+        {
+            uint hash = 2166136261u;
+            for (QChar c : name)
+                hash = (hash ^ c.unicode()) * 16777619u;
+            return hash;
+        }
     };
 
     enum RegistrationType {

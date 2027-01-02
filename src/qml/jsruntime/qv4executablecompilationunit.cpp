@@ -93,11 +93,21 @@ void ExecutableCompilationUnit::populate()
     Q_ASSERT(data);
     const quint32 stringCount = totalStringCount();
     runtimeStrings = (QV4::Heap::String **)calloc(stringCount, sizeof(QV4::Heap::String*));
-    for (uint i = 0; i < stringCount; ++i)
+    // Keep the GC-managed objects per engine. The immutable strings already
+    // carry the identifier table's hash, including JS array index semantics.
+    for (uint i = 0; i < data->stringTableSize; ++i) {
+        const auto *record = data->stringRecord(i);
+        Heap::String *string = engine->newString(data->stringAtInternal(i));
+        string->stringHash = record->hash;
+        string->subtype = record->isArrayIndex() ? Heap::StringOrSymbol::StringType_ArrayIndex
+                                                : Heap::StringOrSymbol::StringType_Regular;
+        runtimeStrings[i] = string;
+    }
+    for (uint i = data->stringTableSize; i < stringCount; ++i)
         runtimeStrings[i] = engine->newString(stringAt(i));
 
-    runtimeRegularExpressions
-            = new QV4::Value[data->regexpTableSize];
+    if (data->regexpTableSize)
+        runtimeRegularExpressions = new QV4::Value[data->regexpTableSize];
     for (uint i = 0; i < data->regexpTableSize; ++i) {
         const CompiledData::RegExp *re = data->regexpAt(i);
         uint f = re->flags();
@@ -113,16 +123,16 @@ void ExecutableCompilationUnit::populate()
         for (uint i = 0; i < data->lookupTableSize; ++i) {
             QV4::Lookup *l = runtimeLookups + i;
 
-            CompiledData::Lookup::Type type
-                    = CompiledData::Lookup::Type(uint(compiledLookups[i].type()));
-            if (type == CompiledData::Lookup::Type_Getter)
-                l->call = Lookup::Call::GetterGeneric;
-            else if (type == CompiledData::Lookup::Type_Setter)
-                l->call = Lookup::Call::SetterGeneric;
-            else if (type == CompiledData::Lookup::Type_GlobalGetter)
-                l->call = Lookup::Call::GlobalGetterGeneric;
-            else if (type == CompiledData::Lookup::Type_QmlContextPropertyGetter)
-                l->call = Lookup::Call::ContextGetterGeneric;
+            // The bytecode stores a two-bit lookup type. Initialize each
+            // runtime slot directly from the corresponding dispatch entry.
+            using Type = CompiledData::Lookup;
+            static_assert(Type::Type_Getter == 0 && Type::Type_Setter == 1
+                          && Type::Type_GlobalGetter == 2 && Type::Type_QmlContextPropertyGetter == 3);
+            static constexpr Lookup::Call calls[] = {
+                Lookup::Call::GetterGeneric, Lookup::Call::SetterGeneric,
+                Lookup::Call::GlobalGetterGeneric, Lookup::Call::ContextGetterGeneric
+            };
+            l->call = calls[uint(compiledLookups[i].type())];
             l->forCall = compiledLookups[i].mode() == CompiledData::Lookup::Mode_ForCall;
             l->nameIndex = compiledLookups[i].nameIndex();
         }
@@ -169,11 +179,13 @@ void ExecutableCompilationUnit::populate()
     };
 
     runtimeFunctions.resize(data->functionTableSize);
-    static const bool staticIgnoreAotCompiledFunctions
-            = qEnvironmentVariableIsSet("QV4_FORCE_INTERPRETER")
-            || !(engine->diskCacheOptions() & ExecutionEngine::DiskCache::AotNative);
-
-    bool ignoreAotCompiledFunctions = staticIgnoreAotCompiledFunctions
+    // Only the environment setting is process-wide. The native-code
+    // preference belongs to this engine, not the first engine to link a unit.
+    static const bool forceInterpreter = qEnvironmentVariableIsSet("QV4_FORCE_INTERPRETER");
+    const bool ignoreAotCompiledFunctions = forceInterpreter
+            || !m_compilationUnit->aotCompiledFunctions
+            || !m_compilationUnit->aotCompiledFunctions->functionPtr
+            || !(engine->diskCacheOptions() & ExecutionEngine::DiskCache::AotNative)
             || !validateCULookupSignatures();
 
     const QQmlPrivate::AOTCompiledFunction *aotFunction

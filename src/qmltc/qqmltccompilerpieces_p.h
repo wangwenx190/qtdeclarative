@@ -113,7 +113,8 @@ struct CodeGenerator
                                                  const QString &target,
                                                  const QQmlJSScope::ConstPtr &targetType,
                                                  int propertyIndex, const QQmlJSMetaProperty &p,
-                                                 int valueTypeIndex, const QString &subTarget);
+                                                 int valueTypeIndex, const QString &subTarget,
+                                                 int propertyBit);
 
     // Used in generate_createTranslationBindingOnProperty to transport its numerous arguments.
     struct TranslationBindingInfo

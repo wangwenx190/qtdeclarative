@@ -7,6 +7,7 @@
 #include "qqstylekitpropertyresolver_p.h"
 
 #include <QtQml/qqmlinfo.h>
+#include <algorithm>
 
 QT_BEGIN_NAMESPACE
 
@@ -1067,9 +1068,11 @@ void QQStyleKitPropertyGroup::forEachRelevantStyleReader(
             return;
 
         const QQStyleKitExtendableControlType readerType = reader->controlType();
-        const auto &baseTypes = QQStyleKitPropertyResolver::baseTypesForType(readerType);
-        if (readerType != controlType && !baseTypes.contains(controlType))
-            return;
+        if (readerType != controlType) {
+            const auto bases = QQStyleKitPropertyResolver::baseTypesForType(readerType);
+            if (std::find(bases.begin(), bases.end(), controlType) == bases.end())
+                return;
+        }
 
         f(reader);
     });

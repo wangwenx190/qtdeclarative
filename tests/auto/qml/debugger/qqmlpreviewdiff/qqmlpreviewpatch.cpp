@@ -1476,15 +1476,7 @@ private:
 
             // Write string data
             CompiledData::String *s = reinterpret_cast<CompiledData::String *>(stringData);
-            s->size = str.size();
-
-            // Write UTF-16 data (little-endian)
-            quint16 *uc = reinterpret_cast<quint16 *>(stringData + sizeof(CompiledData::String));
-            for (int j = 0; j < str.size(); ++j) {
-                uc[j] = str.at(j).unicode();
-            }
-            uc[str.size()] = 0; // Null terminator
-
+            s->initialize(str);
             qsizetype strEntrySize = CompiledData::String::calculateSize(str);
             stringData += strEntrySize;
             currentStringOffset += static_cast<quint32>(strEntrySize);

@@ -14,6 +14,13 @@
 
 #include <private/qquickprofiler_p.h>
 #include <QElapsedTimer>
+#if QT_CONFIG(thread)
+#include <QtCore/qsemaphore.h>
+#include <QtCore/qthreadpool.h>
+#include <QtCore/qvarlengtharray.h>
+#include <atomic>
+#include <utility>
+#endif
 
 #include <qtquick_tracepoints_p.h>
 
@@ -180,18 +187,58 @@ void QSGDistanceFieldGlyphCache::update()
 
     QList<QDistanceField> distanceFields;
     const int pendingGlyphsSize = m_pendingGlyphs.size();
-    distanceFields.reserve(pendingGlyphsSize);
-    for (int i = 0; i < pendingGlyphsSize; ++i) {
-        GlyphData &gd = glyphData(m_pendingGlyphs.at(i));
-
-        QSize size = QSize(qCeil(gd.texCoord.width + gd.texCoord.xMargin * 2),
-                           qCeil(gd.texCoord.height + gd.texCoord.yMargin * 2));
-
-        distanceFields.append(QDistanceField(size,
-                                             gd.path,
-                                             m_pendingGlyphs.at(i),
-                                             m_doubleGlyphResolution));
-        gd.path = QPainterPath(); // no longer needed, so release memory used by the painter path
+    auto fieldSize = [](const GlyphData &gd) {
+        return QSize(qCeil(gd.texCoord.width + gd.texCoord.xMargin * 2),
+                     qCeil(gd.texCoord.height + gd.texCoord.yMargin * 2));
+    };
+#if QT_CONFIG(thread)
+    if (pendingGlyphsSize >= 32 && QThreadPool::globalInstance()->maxThreadCount() > 1) {
+        // Only hand detached work to the pool. Font access, cache mutation
+        // and texture uploads stay on the render thread, in original order.
+        struct Job { QSize size; QPainterPath path; glyph_t glyph; };
+        QVarLengthArray<Job, 64> jobs;
+        jobs.reserve(pendingGlyphsSize);
+        for (int i = 0; i < pendingGlyphsSize; ++i) {
+            const glyph_t glyph = m_pendingGlyphs.at(i);
+            GlyphData &gd = glyphData(glyph);
+            jobs.append(Job{ fieldSize(gd), std::exchange(gd.path, {}), glyph });
+        }
+        distanceFields.resize(pendingGlyphsSize);
+        auto *fields = distanceFields.data();
+        const auto *input = jobs.constData();
+        const bool doubled = m_doubleGlyphResolution;
+        std::atomic<int> next{0};
+        auto render = [=, &next] {
+            for (;;) {
+                const int start = next.fetch_add(4, std::memory_order_relaxed);
+                if (start >= pendingGlyphsSize)
+                    return;
+                const int end = qMin(start + 4, pendingGlyphsSize);
+                for (int i = start; i < end; ++i) {
+                    const auto &job = input[i];
+                    fields[i] = QDistanceField(job.size, job.path, job.glyph, doubled);
+                }
+            }
+        };
+        QSemaphore done;
+        int started = 0;
+        const int helpers = qMin(7, pendingGlyphsSize / 16 - 1);
+        // Never queue work behind tasks that may themselves be waiting on us.
+        auto *pool = QThreadPool::globalInstance();
+        while (started < helpers && pool->tryStart([render, &done] { render(); done.release(); }))
+            ++started;
+        render();
+        done.acquire(started);
+    } else
+#endif
+    {
+        distanceFields.reserve(pendingGlyphsSize);
+        for (int i = 0; i < pendingGlyphsSize; ++i) {
+            const glyph_t glyph = m_pendingGlyphs.at(i);
+            GlyphData &gd = glyphData(glyph);
+            distanceFields.append(QDistanceField(fieldSize(gd), gd.path, glyph, m_doubleGlyphResolution));
+            gd.path = QPainterPath();
+        }
     }
 
     qint64 renderTime = 0;

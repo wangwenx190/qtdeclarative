@@ -346,10 +346,10 @@ Codegen::Reference Codegen::unop(UnaryOperation op, const Reference &expr)
 
     if (expr.isConstant()) {
         auto v = StaticValue::fromReturnedValue(expr.constant);
+        if (op == Not && (v.isNumber() || v.isBoolean() || v.isNullOrUndefined()))
+            return Reference::fromConst(this, Encode(!v.toBoolean()));
         if (v.isNumber()) {
             switch (op) {
-            case Not:
-                return Reference::fromConst(this, Encode(!v.toBoolean()));
             case UMinus:
                 // This duplicates some of the logic from Runtime::UMinus::call()
                 ReturnedValue r;
@@ -524,6 +524,17 @@ void Codegen::condition(ExpressionNode *ast, const BytecodeGenerator::Label *ift
         Q_ASSERT(iffalse == r.iffalse());
         Q_ASSERT(r.result().isValid());
         bytecodeGenerator->setLocation(ast->firstSourceLocation());
+        // Preserve both blocks (including their diagnostics) but avoid
+        // materializing and testing a condition with a known truth value.
+        if (r.result().isConstant()) {
+            const auto value = StaticValue::fromReturnedValue(r.result().constant);
+            if (value.isNumber() || value.isBoolean() || value.isNullOrUndefined()) {
+                const bool takeTrue = value.toBoolean();
+                if (takeTrue != r.trueBlockFollowsCondition())
+                    bytecodeGenerator->jump().link(takeTrue ? *r.iftrue() : *r.iffalse());
+                return;
+            }
+        }
         r.result().loadInAccumulator();
         if (r.trueBlockFollowsCondition())
             bytecodeGenerator->jumpFalse().link(*r.iffalse());
@@ -1681,8 +1692,13 @@ bool Codegen::visit(BinaryExpression *ast)
         if (AST::NumericLiteral *rhs = AST::cast<AST::NumericLiteral *>(ast->right)) {
             visit(rhs);
             right = exprResult();
+        } else if (AST::cast<AST::NullExpression *>(ast->right)) {
+            right = Reference::fromConst(this, Encode::null());
         } else {
-            left = left.storeOnStack(); // force any loads of the lhs, so the rhs won't clobber it
+            // MoveConst does not clobber the accumulator. Delay materializing
+            // literals so the right-hand expression can fold recursively.
+            if (!left.isConstant())
+                left = left.storeOnStack();
             right = expression(ast->right);
         }
         if (hasError())
@@ -1702,6 +1718,96 @@ Codegen::Reference Codegen::binopHelper(BinaryExpression *ast, QSOperator::Op op
 {
     auto loc = combine(ast->left->firstSourceLocation(), ast->right->lastSourceLocation());
     bytecodeGenerator->setLocation(loc);
+    // Fold comparisons of like primitives without invoking JS coercion.
+    // Keep signed zero as a double; a later division can observe its sign.
+    if (left.isConstant() && right.isConstant()) {
+        const auto lhs = StaticValue::fromReturnedValue(left.constant);
+        const auto rhs = StaticValue::fromReturnedValue(right.constant);
+        if (lhs.isBoolean() && rhs.isBoolean()) {
+            const bool equal = lhs.toBoolean() == rhs.toBoolean();
+            switch (oper) {
+            case QSOperator::Equal:
+            case QSOperator::StrictEqual:
+                return Reference::fromConst(this, Encode(equal));
+            case QSOperator::NotEqual:
+            case QSOperator::StrictNotEqual:
+                return Reference::fromConst(this, Encode(!equal));
+            default:
+                break;
+            }
+        }
+        if (lhs.isNumber() && rhs.isNumber()) {
+            const double a = lhs.asDouble(), b = rhs.asDouble();
+            auto number = [this](double x) {
+                if (x >= INT_MIN && x <= INT_MAX && int(x) == x && (x != 0 || !std::signbit(x)))
+                    return Reference::fromConst(this, Encode(int(x)));
+                return Reference::fromConst(this, Encode(x));
+            };
+            switch (oper) {
+            case QSOperator::Add: return number(a + b);
+            case QSOperator::Sub: return number(a - b);
+            case QSOperator::Mul: return number(a * b);
+            case QSOperator::Mod:
+                if (b != 0 && std::isfinite(a))
+                    return number(std::fmod(a, b));
+                break;
+            case QSOperator::LShift:
+                return number(qint32(quint32(lhs.toInt32()) << (rhs.toInt32() & 31)));
+            case QSOperator::RShift:
+                return number(lhs.toInt32() >> (rhs.toInt32() & 31));
+            case QSOperator::URShift:
+                return number(quint32(lhs.toInt32()) >> (rhs.toInt32() & 31));
+            case QSOperator::Equal:
+            case QSOperator::StrictEqual:
+                return Reference::fromConst(this, Encode(a == b));
+            case QSOperator::NotEqual:
+            case QSOperator::StrictNotEqual:
+                return Reference::fromConst(this, Encode(a != b));
+            case QSOperator::Gt: return Reference::fromConst(this, Encode(a > b));
+            case QSOperator::Ge: return Reference::fromConst(this, Encode(a >= b));
+            case QSOperator::Lt: return Reference::fromConst(this, Encode(a < b));
+            case QSOperator::Le: return Reference::fromConst(this, Encode(a <= b));
+            case QSOperator::Div:
+                if (b != 0)
+                    return number(a / b);
+                break;
+            default: break;
+            }
+        }
+    }
+    // Immediate comparisons produce a boolean in the accumulator. Use
+    // them both for branches and for values (for example QML bindings).
+    if (oper == QSOperator::Equal || oper == QSOperator::NotEqual) {
+        if (left.isConstant() && !right.isConstant())
+            qSwap(left, right);
+        if (right.isConstant()) {
+            auto c = StaticValue::fromReturnedValue(right.constant);
+            const bool integer = c.isInt32();
+            if (integer || c.isNull() || c.isUndefined()) {
+                left.loadInAccumulator();
+                if (integer) {
+                    if (oper == QSOperator::Equal) {
+                        Instruction::CmpEqInt cmp;
+                        cmp.lhs = c.int_32();
+                        bytecodeGenerator->addInstruction(cmp);
+                    } else {
+                        Instruction::CmpNeInt cmp;
+                        cmp.lhs = c.int_32();
+                        bytecodeGenerator->addInstruction(cmp);
+                    }
+                } else if (oper == QSOperator::Equal) {
+                    bytecodeGenerator->addInstruction(Instruction::CmpEqNull());
+                } else {
+                    bytecodeGenerator->addInstruction(Instruction::CmpNeNull());
+                }
+                if (exprAccept(cx)) {
+                    addCJump();
+                    return Reference();
+                }
+                return Reference::fromAccumulator(this);
+            }
+        }
+    }
     switch (oper) {
     case QSOperator::Add: {
         left = left.storeOnStack();
@@ -1820,7 +1926,7 @@ Codegen::Reference Codegen::binopHelper(BinaryExpression *ast, QSOperator::Op op
         } else {
             right.loadInAccumulator();
             Instruction::UShr ushr;
-            ushr.lhs = left.stackSlot();
+            ushr.lhs = left.storeOnStack().stackSlot();
             bytecodeGenerator->addInstruction(ushr);
         }
         break;
@@ -1833,7 +1939,7 @@ Codegen::Reference Codegen::binopHelper(BinaryExpression *ast, QSOperator::Op op
         } else {
             right.loadInAccumulator();
             Instruction::Shr shr;
-            shr.lhs = left.stackSlot();
+            shr.lhs = left.storeOnStack().stackSlot();
             bytecodeGenerator->addInstruction(shr);
         }
         break;
@@ -1846,7 +1952,7 @@ Codegen::Reference Codegen::binopHelper(BinaryExpression *ast, QSOperator::Op op
         } else {
             right.loadInAccumulator();
             Instruction::Shl shl;
-            shl.lhs = left.stackSlot();
+            shl.lhs = left.storeOnStack().stackSlot();
             bytecodeGenerator->addInstruction(shl);
         }
         break;
@@ -1970,47 +2076,6 @@ Codegen::Reference Codegen::binopHelper(BinaryExpression *ast, QSOperator::Op op
 
 Codegen::Reference Codegen::jumpBinop(QSOperator::Op oper, Reference &left, Reference &right)
 {
-    // See if we can generate specialized comparison instructions:
-    if (oper == QSOperator::Equal || oper == QSOperator::NotEqual) {
-        // Because == and != are reflexive, we can do the following:
-        if (left.isConstant() && !right.isConstant())
-            qSwap(left, right); // null==a -> a==null
-
-        if (right.isConstant()) {
-            StaticValue c = StaticValue::fromReturnedValue(right.constant);
-            if (c.isNull() || c.isUndefined()) {
-                left.loadInAccumulator();
-                if (oper == QSOperator::Equal) {
-                    Instruction::CmpEqNull cmp;
-                    bytecodeGenerator->addInstruction(cmp);
-                    addCJump();
-                    return Reference();
-                } else if (oper == QSOperator::NotEqual) {
-                    Instruction::CmpNeNull cmp;
-                    bytecodeGenerator->addInstruction(cmp);
-                    addCJump();
-                    return Reference();
-                }
-            } else if (c.isInt32()) {
-                left.loadInAccumulator();
-                if (oper == QSOperator::Equal) {
-                    Instruction::CmpEqInt cmp;
-                    cmp.lhs = c.int_32();
-                    bytecodeGenerator->addInstruction(cmp);
-                    addCJump();
-                    return Reference();
-                } else if (oper == QSOperator::NotEqual) {
-                    Instruction::CmpNeInt cmp;
-                    cmp.lhs = c.int_32();
-                    bytecodeGenerator->addInstruction(cmp);
-                    addCJump();
-                    return Reference();
-                }
-
-            }
-        }
-    }
-
     left = left.storeOnStack();
     right.loadInAccumulator();
 

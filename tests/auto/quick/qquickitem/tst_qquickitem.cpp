@@ -210,6 +210,7 @@ private slots:
     void objectChildTransform();
 
     void contains_data();
+    void sharedParentMapping();
     void contains();
     void containsContainmentMask_data();
     void containsContainmentMask();
@@ -2180,6 +2181,35 @@ void tst_qquickitem::contains_data()
     QTest::newRow("(150, 150) = false") << 150 << 150 << false;
 }
 
+void tst_qquickitem::sharedParentMapping()
+{
+    QQuickItem root, parent(&root), first(&parent), second(&parent);
+    root.setPosition({32.25, -12.75});
+    parent.setPosition({2.5, 4.5});
+    first.setPosition({100, 100});
+    second.setPosition({10, 20});
+    const QPointF point(3.5, -1.75);
+    auto compare = [&]() {
+        for (const auto *source : { &parent, &first, &second }) {
+            for (const auto *target : { &parent, &first, &second }) {
+                const auto expected = target->mapFromScene(source->mapToScene(point));
+                QCOMPARE(source->mapToItem(target, point), expected);
+                QCOMPARE(target->mapFromItem(source, point), expected);
+            }
+        }
+    };
+    compare();
+    second.setRotation(22);
+    compare();
+    root.setScale(-2);
+    parent.setRotation(46);
+    compare();
+    first.setScale(0);
+    compare();
+    root.setScale(0);
+    compare();
+}
+
 void tst_qquickitem::contains()
 {
     // Tests that contains works, but also checks that mapToItem/mapFromItem
@@ -2249,6 +2279,27 @@ void tst_qquickitem::containsContainmentMask()
 
 void tst_qquickitem::childAt()
 {
+    {
+        QQuickItem grandparent;
+        QQuickItem parent(&grandparent);
+        QQuickItem child(&parent);
+        grandparent.setPosition({100.25, 50.5});
+        parent.setPosition({-7.5, 8.75});
+        child.setPosition({10, 30});
+        child.setSize({40, 40});
+        for (qreal rotation : {0., 35.}) {
+            grandparent.setRotation(rotation);
+            child.setRotation(rotation);
+            const QPointF center(30, 50);
+            QCOMPARE(parent.childAt(center.x(), center.y()), &child);
+            const auto scene = parent.mapToScene(center);
+            QVERIFY(qAbs(child.mapFromScene(scene).x() - 20) < 1e-8);
+            QVERIFY(qAbs(child.mapFromScene(scene).y() - 20) < 1e-8);
+        }
+        grandparent.setScale(0);
+        QCOMPARE(child.mapFromScene(QPointF(10, 20)), QPointF(10, 20));
+    }
+
     QQuickView view;
     view.setSource(testFileUrl("childAtRectangle.qml"));
     QQuickItem *root = qobject_cast<QQuickItem*>(view.rootObject());

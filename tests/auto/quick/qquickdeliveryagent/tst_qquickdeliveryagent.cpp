@@ -857,6 +857,19 @@ void tst_qquickdeliveryagent::mouseMoveHoverEfficiency() // QTBUG-140340
     QCursor::setPos(window.geometry().topRight() + QPoint(100, 100));
 #endif
 
+    auto resetHoverFlags = [&] {
+        for (auto *item : {outerItems[i1], outerItems[i2], nestedItems[i1], nestedItems[i2]}) {
+            item->hoverEnter = false;
+            item->hoverLeave = false;
+        }
+    };
+    // Showing the window under the real cursor can already produce an
+    // enter/leave pair. Start in the gap between items with no hover.
+    QCoreApplication::processEvents();
+    QTest::mouseMove(&window, QPoint(39, 19));
+    deliveryAgent->flushFrameSynchronousEvents(&window);
+    resetHoverFlags();
+
     const QPoint h1 = nestedItems[i1]->mapToScene({10, 10}).toPoint();
     const QPoint h2 = nestedItems[i2]->mapToScene({10, 10}).toPoint();
 
@@ -865,7 +878,11 @@ void tst_qquickdeliveryagent::mouseMoveHoverEfficiency() // QTBUG-140340
         const bool first = !(i % 2);
         const QPoint p = first ? h1 : h2;
         deliveryAgent->flushFrameSynchronousEvents(&window);
-        QTest::mouseMove(&window, p);
+        // Use QTest's synchronous delivery without its trailing
+        // processEvents(). Native leave events must not interleave with
+        // the simulated move before we inspect its hover transitions.
+        qt_handleMouseEvent(&window, p, window.mapToGlobal(p), Qt::NoButton, Qt::NoButton,
+                            QEvent::MouseMove, Qt::NoModifier, ++QTest::lastMouseTimestamp);
         HoverItem *tEntered = nestedItems[first ? i1 : i2];
         HoverItem *tLeft = nestedItems[first ? i2 : i1];
         QCOMPARE(tEntered->hoverEnter, true);
@@ -876,15 +893,7 @@ void tst_qquickdeliveryagent::mouseMoveHoverEfficiency() // QTBUG-140340
         QCOMPARE(static_cast<HoverItem *>(tEntered->parentItem())->hoverEnter, true);
         QCOMPARE(static_cast<HoverItem *>(tLeft->parentItem())->hoverEnter, false);
 
-        // reset flags for next time
-        outerItems[i1]->hoverEnter = false;
-        outerItems[i2]->hoverEnter = false;
-        outerItems[i1]->hoverLeave = false;
-        outerItems[i2]->hoverLeave = false;
-        nestedItems[i1]->hoverEnter = false;
-        nestedItems[i2]->hoverEnter = false;
-        nestedItems[i1]->hoverLeave = false;
-        nestedItems[i2]->hoverLeave = false;
+        resetHoverFlags();
 
 #ifdef QT_BUILD_INTERNAL
         qCDebug(lcTests) << "step" << i << ": counters"

@@ -493,13 +493,20 @@ QDebug operator<<(QDebug dbg, const Lexer &l)
 }
 }
 
+static inline bool isAsciiIdentifierStart(uint ch)
+{
+    return (ch | 0x20u) - u'a' < 26 || ch == u'$' || ch == u'_';
+}
+
+static inline bool isAsciiIdentifierPart(uint ch)
+{
+    return isAsciiIdentifierStart(ch) || ch - u'0' < 10;
+}
+
 static inline bool isIdentifierStart(uint ch)
 {
-    // fast path for ascii
-    if ((ch >= u'a' && ch <= u'z') ||
-        (ch >= u'A' && ch <= u'Z') ||
-        ch == u'$' || ch == u'_')
-        return true;
+    if (ch < 128)
+        return isAsciiIdentifierStart(ch);
 
     switch (QChar::category(ch)) {
     case QChar::Number_Letter:
@@ -517,12 +524,9 @@ static inline bool isIdentifierStart(uint ch)
 
 static bool isIdentifierPart(uint ch)
 {
-    // fast path for ascii
-    if ((ch >= u'a' && ch <= u'z') ||
-        (ch >= u'A' && ch <= u'Z') ||
-        (ch >= u'0' && ch <= u'9') ||
-        ch == u'$' || ch == u'_' ||
-        ch == 0x200c /* ZWNJ */ || ch == 0x200d /* ZWJ */)
+    if (ch < 128)
+        return isAsciiIdentifierPart(ch);
+    if (ch == 0x200c /* ZWNJ */ || ch == 0x200d /* ZWJ */)
         return true;
 
     switch (QChar::category(ch)) {
@@ -891,6 +895,17 @@ again:
                     _tokenText += QChar(c);
                 }
                 _state.validTokenText = true;
+            }
+            // Plain ASCII cannot contain a line terminator or a surrogate.
+            // Leave the first non-identifier character to scanChar() so it
+            // still handles CRLF, escapes, and source positions normally.
+            if (!identifierWithEscapeChars && isAsciiIdentifierPart(_state.currentChar.unicode())) {
+                const QChar *p = _codePtr;
+                while (p < _endPtr && isAsciiIdentifierPart(p->unicode()))
+                    ++p;
+                _currentColumnNumber += p - _codePtr;
+                _codePtr = p;
+                scanChar();
             }
             while (_codePtr <= _endPtr) {
                 c = _state.currentChar.unicode();

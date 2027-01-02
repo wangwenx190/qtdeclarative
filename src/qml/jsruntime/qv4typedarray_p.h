@@ -23,7 +23,7 @@ QT_BEGIN_NAMESPACE
 
 namespace QV4 {
 
-struct ArrayBuffer;
+struct SharedArrayBuffer;
 
 enum TypedArrayType {
     Int8Array,
@@ -65,6 +65,8 @@ struct TypedArrayOperations {
     const char *name;
     Read read;
     Write write;
+    void (*fill)(char *data, uint count, Value value);
+    qint64 (*find)(const char *data, uint start, uint length, double needle, bool matchNaN);
     AtomicModify atomicModifyOps[AtomicModifyOps::NAtomicModifyOps];
     AtomicCompareExchange atomicCompareExchange;
     AtomicLoad atomicLoad;
@@ -74,7 +76,7 @@ struct TypedArrayOperations {
 namespace Heap {
 
 #define TypedArrayMembers(class, Member) \
-    Member(class, Pointer, ArrayBuffer *, buffer) \
+    Member(class, Pointer, SharedArrayBuffer *, buffer) \
     Member(class, NoMark, const TypedArrayOperations *, type) \
     Member(class, NoMark, uint, byteLength) \
     Member(class, NoMark, uint, byteOffset) \

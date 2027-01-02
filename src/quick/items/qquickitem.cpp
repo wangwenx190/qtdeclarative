@@ -3066,7 +3066,8 @@ void QQuickItemPrivate::addChild(QQuickItem *child)
     if (childPrivate->subtreeHoverEnabled && !subtreeHoverEnabled)
         setHasHoverInChild(true);
 
-    childPrivate->recursiveRefFromEffectItem(extra.value().recursiveEffectRefCount);
+    if (extra.isAllocated() && extra->recursiveEffectRefCount)
+        childPrivate->recursiveRefFromEffectItem(extra->recursiveEffectRefCount);
     markSortedChildrenDirty(child);
     dirty(QQuickItemPrivate::ChildrenChanged);
 
@@ -3083,7 +3084,10 @@ void QQuickItemPrivate::removeChild(QQuickItem *child)
     if (!inDestructor) {
         // if we are getting destroyed, then the destructor will clear the list
         Q_ASSERT(childItems.contains(child));
-        childItems.removeOne(child);
+        if (childItems.constLast() == child)
+            childItems.removeLast();
+        else
+            childItems.removeOne(child);
         Q_ASSERT(!childItems.contains(child));
     }
 
@@ -3098,7 +3102,8 @@ void QQuickItemPrivate::removeChild(QQuickItem *child)
     if (childPrivate->subtreeHoverEnabled && subtreeHoverEnabled)
         setHasHoverInChild(false);
 
-    childPrivate->recursiveRefFromEffectItem(-extra.value().recursiveEffectRefCount);
+    if (extra.isAllocated() && extra->recursiveEffectRefCount)
+        childPrivate->recursiveRefFromEffectItem(-extra->recursiveEffectRefCount);
     if (!inDestructor) {
         markSortedChildrenDirty(child);
         dirty(QQuickItemPrivate::ChildrenChanged);
@@ -3223,6 +3228,35 @@ quint64 QQuickItemPrivate::windowToItemTransform_counter = 0;
 quint64 QQuickItemPrivate::effectiveClippingSkips_counter = 0;
 #endif
 
+// Start with a translation and promote to a full matrix at the first
+// non-trivial transform. Walk parent first to preserve the addition order
+// of QTransform::translate(). No state survives binding or tree changes.
+static inline bool addItemTranslation(const QQuickItemPrivate *item, QPointF *offset)
+{
+    if (!item->transforms.isEmpty() || item->scale() != 1 || item->rotation() != 0)
+        return false;
+    const QPointF sum = *offset + QPointF(item->x.valueBypassingBindings(),
+                                         item->y.valueBypassingBindings());
+    // QTransform classifies tiny translations as identity. Use its exact
+    // rules for the rest of the chain in this case.
+    if (qFuzzyIsNull(sum.x()) && qFuzzyIsNull(sum.y()) && (sum.x() != 0 || sum.y() != 0))
+        return false;
+    *offset = sum;
+    return true;
+}
+
+static bool sceneTranslation(const QQuickItemPrivate *item, QPointF *offset, QTransform *matrix)
+{
+    if (!item->parentItem
+            || sceneTranslation(QQuickItemPrivate::get(item->parentItem), offset, matrix)) {
+        if (addItemTranslation(item, offset))
+            return true;
+        *matrix = QTransform::fromTranslate(offset->x(), offset->y());
+    }
+    item->itemToParentTransform(matrix);
+    return false;
+}
+
 /*!
     Returns a transform that maps points from window space into item space.
 */
@@ -3245,9 +3279,11 @@ QTransform QQuickItemPrivate::itemToWindowTransform() const
 #endif
     // item's parent must not be itself, otherwise calling itemToWindowTransform() on it is infinite recursion
     Q_ASSERT(!parentItem || QQuickItemPrivate::get(parentItem) != this);
-    QTransform rv = parentItem ? QQuickItemPrivate::get(parentItem)->itemToWindowTransform() : QTransform();
-    itemToParentTransform(&rv);
-    return rv;
+    QPointF offset;
+    QTransform matrix;
+    if (sceneTranslation(this, &offset, &matrix))
+        return QTransform::fromTranslate(offset.x(), offset.y());
+    return matrix;
 }
 
 /*!
@@ -3718,7 +3754,7 @@ void QQuickItemPrivate::transform_clear(QQmlListProperty<QQuickTransform> *prop)
 
 void QQuickItemPrivate::_q_resourceObjectDeleted(QObject *object)
 {
-    if (extra.isAllocated() && extra->resourcesList.contains(object))
+    if (extra.isAllocated())
         extra->resourcesList.removeAll(object);
 }
 
@@ -5126,9 +5162,32 @@ QQuickItem *QQuickItem::childAt(qreal x, qreal y) const
     const QList<QQuickItem *> children = childItems();
     for (int i = children.size()-1; i >= 0; --i) {
         QQuickItem *child = children.at(i);
-        // Map coordinates to the child element's coordinate space
-        QPointF point = mapToItem(child, QPointF(x, y));
-        if (child->isVisible() && child->contains(point))
+        if (!child->isVisible())
+            continue;
+        // contains() is virtual and can change the hierarchy between
+        // candidates. Share the parent walk only within a single mapping.
+        const auto *cd = QQuickItemPrivate::get(child);
+        QPointF point(x, y), offset;
+        if (cd->parentItem == this) {
+            QTransform matrix;
+            if (sceneTranslation(d_func(), &offset, &matrix)) {
+                point += offset;
+                if (addItemTranslation(cd, &offset)) {
+                    point -= offset;
+                    if (child->contains(point))
+                        return child;
+                    continue;
+                }
+                matrix = QTransform::fromTranslate(offset.x(), offset.y());
+            } else {
+                point = matrix.map(point);
+            }
+            cd->itemToParentTransform(&matrix);
+            point = matrix.inverted().map(point);
+        } else {
+            point = mapToItem(child, point);
+        }
+        if (child->contains(point))
             return child;
     }
     return nullptr;
@@ -7056,7 +7115,8 @@ void QQuickItemPrivate::addToDirtyList()
         if (nextDirtyItem) QQuickItemPrivate::get(nextDirtyItem)->prevDirtyItem = &nextDirtyItem;
         prevDirtyItem = &p->dirtyItemList;
         p->dirtyItemList = q;
-        p->dirtyItem(q, true);
+        // Both callers notify the window after insertion, with different
+        // visibility policies. Notifying here as well emits sceneChanged twice.
     }
     Q_ASSERT(prevDirtyItem);
 }
@@ -9096,16 +9156,50 @@ void QQuickItem::setContainmentMask(QObject *mask)
 */
 QPointF QQuickItem::mapToItem(const QQuickItem *item, const QPointF &point) const
 {
-    QPointF p = mapToScene(point);
-    if (item) {
-        const auto *itemWindow = item->window();
-        const auto *thisWindow = window();
-        if (thisWindow && itemWindow && itemWindow != thisWindow)
-            p = itemWindow->mapFromGlobal(thisWindow->mapToGlobal(p));
+    if (!item)
+        return mapToScene(point);
 
-        p = item->mapFromScene(p);
+    const auto *from = d_func();
+    const auto *to = item->d_func();
+    const auto *parent = from->parentItem;
+    // Share the walk to the common parent, keeping the scene-space
+    // round trip even for singular, projective or tiny transforms.
+    const bool siblings = parent && parent == to->parentItem;
+    if ((siblings || parent == item || to->parentItem == this)
+            && from->window == to->window && from->transforms.isEmpty()) {
+        const auto *common = to->parentItem == this ? from : QQuickItemPrivate::get(parent);
+        QPointF offset;
+        QTransform matrix;
+        QPointF scene;
+        if (sceneTranslation(common, &offset, &matrix)) {
+            QPointF sourceOffset = offset;
+            if (from == common || addItemTranslation(from, &sourceOffset)) {
+                scene = point + sourceOffset;
+            } else {
+                auto source = QTransform::fromTranslate(offset.x(), offset.y());
+                from->itemToParentTransform(&source);
+                scene = source.map(point);
+            }
+            if (to == common || addItemTranslation(to, &offset))
+                return scene - offset;
+            matrix = QTransform::fromTranslate(offset.x(), offset.y());
+        } else {
+            auto source = matrix;
+            if (from != common)
+                from->itemToParentTransform(&source);
+            scene = source.map(point);
+        }
+        if (to != common)
+            to->itemToParentTransform(&matrix);
+        return matrix.inverted().map(scene);
     }
-    return p;
+
+    QPointF p = mapToScene(point);
+    const auto *itemWindow = item->window();
+    const auto *thisWindow = window();
+    if (thisWindow && itemWindow && itemWindow != thisWindow)
+        p = itemWindow->mapFromGlobal(thisWindow->mapToGlobal(p));
+    return item->mapFromScene(p);
 }
 
 /*!
@@ -9120,7 +9214,11 @@ QPointF QQuickItem::mapToItem(const QQuickItem *item, const QPointF &point) cons
 QPointF QQuickItem::mapToScene(const QPointF &point) const
 {
     Q_D(const QQuickItem);
-    return d->itemToWindowTransform().map(point);
+    QPointF offset;
+    QTransform matrix;
+    if (sceneTranslation(d, &offset, &matrix))
+        return point + offset;
+    return matrix.map(point);
 }
 
 /*!
@@ -9202,15 +9300,7 @@ QRectF QQuickItem::mapRectToScene(const QRectF &rect) const
 */
 QPointF QQuickItem::mapFromItem(const QQuickItem *item, const QPointF &point) const
 {
-    QPointF p = point;
-    if (item) {
-        p = item->mapToScene(point);
-        const auto *itemWindow = item->window();
-        const auto *thisWindow = window();
-        if (thisWindow && itemWindow && itemWindow != thisWindow)
-            p = thisWindow->mapFromGlobal(itemWindow->mapToGlobal(p));
-    }
-    return mapFromScene(p);
+    return item ? item->mapToItem(this, point) : mapFromScene(point);
 }
 
 /*!
@@ -9225,7 +9315,11 @@ QPointF QQuickItem::mapFromItem(const QQuickItem *item, const QPointF &point) co
 QPointF QQuickItem::mapFromScene(const QPointF &point) const
 {
     Q_D(const QQuickItem);
-    return d->windowToItemTransform().map(point);
+    QPointF offset;
+    QTransform matrix;
+    if (sceneTranslation(d, &offset, &matrix))
+        return point - offset;
+    return matrix.inverted().map(point);
 }
 
 /*!

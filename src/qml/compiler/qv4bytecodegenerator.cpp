@@ -108,12 +108,17 @@ void BytecodeGenerator::compressInstructions()
 {
     // first round: compress all non jump instructions
     int position = 0;
+    bool hasJumps = false;
     for (auto &i : instructions) {
         i.position = position;
         if (i.offsetForJump == -1)
             packInstruction(i);
+        else
+            hasJumps = true;
         position += i.size;
     }
+    if (!hasJumps)
+        return;
 
     adjustJumpOffsets();
 
@@ -138,7 +143,10 @@ void BytecodeGenerator::finalize(Compiler::Context *context)
     compressInstructions();
 
     // collect content and line numbers
-    QByteArray code;
+    const int byteCount = instructions.isEmpty() ? 0
+            : instructions.constLast().position + instructions.constLast().size;
+    QByteArray code(byteCount, Qt::Uninitialized);
+    char *const bytes = code.data();
     QList<CompiledData::CodeOffsetToLineAndStatement> lineAndStatementNumbers;
 
     currentLine = -1;
@@ -150,16 +158,16 @@ void BytecodeGenerator::finalize(Compiler::Context *context)
             currentLine = instructions[i].line;
             currentStatement = instructions[i].statement;
             CompiledData::CodeOffsetToLineAndStatement entry;
-            entry.codeOffset = code.size();
+            entry.codeOffset = instructions[i].position;
             entry.line = currentLine;
             entry.statement = currentStatement;
             lineAndStatementNumbers.append(entry);
         }
 
         if (m_sourceLocationTable)
-            m_sourceLocationTable->entries[i].offset = static_cast<quint32>(code.size());
+            m_sourceLocationTable->entries[i].offset = static_cast<quint32>(instructions[i].position);
 
-        code.append(reinterpret_cast<const char *>(instructions[i].packed), instructions[i].size);
+        memcpy(bytes + instructions[i].position, instructions[i].packed, instructions[i].size);
     }
 
     context->code = code;
@@ -177,6 +185,14 @@ int BytecodeGenerator::addInstructionHelper(Instr::Type type, const Instr &i, in
     if (!reachable)
         return -1;
 
+    // Labels clear lastInstrType. Within a basic block LoadReg keeps
+    // both locations identical until an instruction modifies either one.
+    if (lastInstrType == int(Instr::Type::LoadReg)) {
+        const auto reg = lastInstr.as<Instruction::LoadReg>().reg;
+        if ((type == Instr::Type::LoadReg && i.as<Instruction::LoadReg>().reg == reg)
+                || (type == Instr::Type::StoreReg && i.as<Instruction::StoreReg>().reg == reg))
+            return -1;
+    }
     if (lastInstrType == int(Instr::Type::StoreReg)) {
         if (type == Instr::Type::LoadReg) {
             if (i.as<Instruction::LoadReg>().reg == lastInstr.as<Instruction::StoreReg>().reg) {

@@ -321,25 +321,6 @@ methods when overriding them, to guarantee that all element are really visited
 /*!
 returns a set with all Ui* Nodes (i.e. the top level non javascript Qml)
 */
-QSet<int> VisitAll::uiKinds()
-{
-    static QSet<int> res({ AST::Node::Kind_UiObjectMemberList, AST::Node::Kind_UiArrayMemberList,
-                           AST::Node::Kind_UiParameterList,    AST::Node::Kind_UiHeaderItemList,
-                           AST::Node::Kind_UiEnumMemberList,   AST::Node::Kind_UiAnnotationList,
-
-                           AST::Node::Kind_UiArrayBinding,     AST::Node::Kind_UiImport,
-                           AST::Node::Kind_UiObjectBinding,    AST::Node::Kind_UiObjectDefinition,
-                           AST::Node::Kind_UiInlineComponent,  AST::Node::Kind_UiObjectInitializer,
-#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
-                           AST::Node::Kind_UiPragmaValueList,
-#endif
-                           AST::Node::Kind_UiPragma,           AST::Node::Kind_UiProgram,
-                           AST::Node::Kind_UiPublicMember,     AST::Node::Kind_UiQualifiedId,
-                           AST::Node::Kind_UiScriptBinding,    AST::Node::Kind_UiSourceElement,
-                           AST::Node::Kind_UiEnumDeclaration,  AST::Node::Kind_UiVersionSpecifier,
-                           AST::Node::Kind_UiRequired,         AST::Node::Kind_UiAnnotation });
-    return res;
-}
 
 // internal private class to set all the starts/ends of the nodes/regions
 class AstRangesVisitor final : protected VisitAll
@@ -353,7 +334,7 @@ public:
 
     void throwRecursionDepthError() override { }
 
-    static const QSet<int> kindsToSkip();
+    static bool shouldSkipKind(int kind);
     static bool shouldSkipRegion(const DomItem &item, FileLocationRegion region);
 
     void addSourceLocations(Node *n, qsizetype start, qsizetype end, CommentAnchor commentAnchor)
@@ -378,7 +359,7 @@ public:
 
     bool preVisit(Node *n) override
     {
-        if (!kindsToSkip().contains(n->kind)) {
+        if (!shouldSkipKind(n->kind)) {
             addSourceLocations(n);
         }
         return true;
@@ -591,21 +572,22 @@ void AstRangesVisitor::addItemRanges(
     }
 }
 
-const QSet<int> AstRangesVisitor::kindsToSkip()
+bool AstRangesVisitor::shouldSkipKind(int kind)
 {
-    static QSet<int> res = QSet<int>({
-                                             AST::Node::Kind_ArgumentList,
-                                             AST::Node::Kind_FormalParameterList,
-                                             AST::Node::Kind_ImportsList,
-                                             AST::Node::Kind_ExportsList,
-                                             AST::Node::Kind_StatementList,
-                                             AST::Node::Kind_VariableDeclarationList,
-                                             AST::Node::Kind_ClassElementList,
-                                             AST::Node::Kind_PatternElementList,
-                                             AST::Node::Kind_PatternPropertyList,
-                                     })
-                                   .unite(VisitAll::uiKinds());
-    return res;
+    switch (kind) {
+    case AST::Node::Kind_ArgumentList:
+    case AST::Node::Kind_FormalParameterList:
+    case AST::Node::Kind_ImportsList:
+    case AST::Node::Kind_ExportsList:
+    case AST::Node::Kind_StatementList:
+    case AST::Node::Kind_VariableDeclarationList:
+    case AST::Node::Kind_ClassElementList:
+    case AST::Node::Kind_PatternElementList:
+    case AST::Node::Kind_PatternPropertyList:
+        return true;
+    default:
+        return VisitAll::isUiKind(kind);
+    }
 }
 
 /*! \internal

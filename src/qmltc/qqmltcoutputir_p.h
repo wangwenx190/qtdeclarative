@@ -20,6 +20,7 @@
 #include <QtCore/qlist.h>
 #include <QtCore/qstringlist.h>
 #include <QtCore/qset.h>
+#include <QtCore/qhash.h>
 
 #include <private/qqmljsmetatypes_p.h>
 
@@ -125,6 +126,8 @@ struct PropertyInitializer
     // A member containing a cache of properties that were actually
     // set that can be referenced later..
     Variable initializedCache;
+    // Host-side map only. The generated initializer uses constant bit indices.
+    QHash<QString, int> propertyBits;
 
     // Setter methods for each property.
     QList<Method> propertySetters;

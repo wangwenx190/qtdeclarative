@@ -256,16 +256,19 @@ void QColorOutput::write(QStringView message, int colorID)
 void QColorOutput::writePrefixedMessage(const QString &message, QtMsgType type,
                                        const QString &prefix)
 {
-    static const QHash<QtMsgType, QString> prefixes = {
-        {QtMsgType::QtCriticalMsg, QStringLiteral("Error")},
-        {QtMsgType::QtWarningMsg, QStringLiteral("Warning")},
-        {QtMsgType::QtInfoMsg, QStringLiteral("Info")},
-        {QtMsgType::QtDebugMsg, QStringLiteral("Hint")}
+    constexpr auto defaultPrefix = [](QtMsgType type) -> QStringView {
+        switch (type) {
+        case QtCriticalMsg: return u"Error";
+        case QtWarningMsg: return u"Warning";
+        case QtInfoMsg: return u"Info";
+        case QtDebugMsg: return u"Hint";
+        case QtFatalMsg: return u"Fatal";
+        }
+        Q_UNREACHABLE_RETURN({});
     };
-
-    Q_ASSERT(prefixes.contains(type));
     Q_ASSERT(prefix.isEmpty() || prefix.front().isUpper());
-    write((prefix.isEmpty() ? prefixes[type] : prefix) + QStringLiteral(": "), type);
+    const QStringView label = prefix.isEmpty() ? defaultPrefix(type) : QStringView(prefix);
+    write(label.toString() + QStringLiteral(": "), type);
     writeUncolored(message);
 }
 

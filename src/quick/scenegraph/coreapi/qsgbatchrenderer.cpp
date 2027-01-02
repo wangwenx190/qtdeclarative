@@ -20,8 +20,15 @@
 #include "qsgrhivisualizer_p.h"
 
 #include <QtQuick/private/qsgnode_p.h>
+#include <QtQuick/qsgflatcolormaterial.h>
+#include <QtQuick/qsgtexturematerial.h>
 
 #include <algorithm>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 QT_BEGIN_NAMESPACE
 
@@ -50,7 +57,7 @@ DECLARE_DEBUG_VAR(noclip)
 
 static inline int size_of_type(int type)
 {
-    static int sizes[] = {
+    static constexpr int sizes[] = {
         sizeof(char),
         sizeof(unsigned char),
         sizeof(short),
@@ -632,7 +639,7 @@ void Updater::updateRootTransforms(Node *node, Node *root, const QMatrix4x4 &com
     }
 }
 
-int qsg_positionAttribute(QSGGeometry *g)
+int qsg_positionAttribute(const QSGGeometry *g)
 {
     int vaOffset = 0;
     for (int a=0; a<g->attributeCount(); ++a) {
@@ -1050,6 +1057,10 @@ void Renderer::releaseCachedResources()
 
 void Renderer::invalidateAndRecycleBatch(Batch *b)
 {
+    // A tagged subtree can invalidate a batch before cleanupBatches sees it.
+    if (b->inPool)
+        return;
+    b->inPool = true;
     if (b->vbo.buf != nullptr && m_vboPoolCost + b->vbo.buf->size() <= quint32(m_bufferPoolSizeLimit)) {
         m_vboPool.add(b->vbo.buf);
         m_vboPoolCost += b->vbo.buf->size();
@@ -1065,9 +1076,6 @@ void Renderer::invalidateAndRecycleBatch(Batch *b)
     b->vbo.buf = nullptr;
     b->ibo.buf = nullptr;
     b->invalidate();
-    for (int i=0; i<m_batchPool.size(); ++i)
-        if (b == m_batchPool.at(i))
-            return;
     m_batchPool.add(b);
 }
 
@@ -1795,7 +1803,11 @@ void Renderer::cleanupBatches(QDataBuffer<Batch *> *batches) {
         return;
 
     qsizetype writeIndex = 0;
-    for (qsizetype i = 0; i < n; ++i) {
+    while (writeIndex < n && batches->at(writeIndex)->first)
+        ++writeIndex;
+    if (writeIndex == n)
+        return;
+    for (qsizetype i = writeIndex; i < n; ++i) {
         Batch *b = batches->at(i);
         if (b->first)
             (*batches).data()[writeIndex++] = b;
@@ -1805,12 +1817,61 @@ void Renderer::cleanupBatches(QDataBuffer<Batch *> *batches) {
     batches->resize(writeIndex);
 }
 
+// Order is significant even in the opaque list. Build predecessor links
+// within each contiguous root, without reordering nodes or batches. The hash
+// is a filter only; the normal compatibility tests still decide every merge.
+static size_t opaqueKey(Element *e)
+{
+    const auto *node = e->node;
+    const auto *geometry = node->geometry();
+    const auto *material = node->activeMaterial();
+    const auto *type = material->type();
+    size_t key = qHashMulti(0, node->clipList(), geometry->attributes(),
+                            geometry->drawingMode(), geometry->indexType(),
+                            type, material->viewCount(), uint(e->mutabilityGroup));
+    static const auto *flat = QSGFlatColorMaterial().type();
+    static const auto *texture = QSGOpaqueTextureMaterial().type();
+    static const auto *blended = QSGTextureMaterial().type();
+    if (type == flat)
+        key = qHashMulti(key, static_cast<const QSGFlatColorMaterial *>(material)->color().rgba());
+    else if (type == texture || type == blended) {
+        if (const auto *t = static_cast<const QSGOpaqueTextureMaterial *>(material)->texture())
+            key = qHashMulti(key, t->comparisonKey());
+    }
+    return key;
+}
+
 void Renderer::prepareOpaqueBatches()
 {
+    // Uniform runs finish in one scan. Pay for indexing only after repeated
+    // long scans in a heterogeneous list.
+    QVarLengthArray<int, 64> previous;
+    int longScans = 0;
     for (int i=m_opaqueRenderList.size() - 1; i >= 0; --i) {
         Element *ei = m_opaqueRenderList.at(i);
         if (!ei || ei->batch || ei->node->geometry()->vertexCount() == 0)
             continue;
+        if (previous.isEmpty() && longScans >= 2 && i >= 64) {
+            previous.resize(i + 1);
+            QHash<size_t, int> heads;
+            heads.reserve(i + 1);
+            Node *root = nullptr;
+            for (int j = 0; j <= i; ++j) {
+                Element *candidate = m_opaqueRenderList.at(j);
+                if (!candidate)
+                    continue;
+                if (candidate->root != root) {
+                    heads.clear();
+                    root = candidate->root;
+                }
+                if (candidate->batch || candidate->node->geometry()->vertexCount() == 0)
+                    continue;
+                // Store one-based positions so zero denotes an empty bucket.
+                int &head = heads[opaqueKey(candidate)];
+                previous[j] = head - 1;
+                head = j + 1;
+            }
+        }
         Batch *batch = newBatch();
         batch->first = ei;
         batch->root = ei->root;
@@ -1825,7 +1886,11 @@ void Renderer::prepareOpaqueBatches()
 
         QSGGeometryNode *gni = ei->node;
 
-        for (int j = i - 1; j >= 0; --j) {
+        const QSGGeometry *gniGeometry = gni->geometry();
+        const QSGMaterial *gniMaterial = gni->activeMaterial();
+        const int *links = previous.isEmpty() ? nullptr : previous.constData();
+        int j = links ? links[i] : i - 1;
+        for (; j >= 0; j = links ? links[j] : j - 1) {
             Element *ej = m_opaqueRenderList.at(j);
             if (!ej)
                 continue;
@@ -1836,8 +1901,6 @@ void Renderer::prepareOpaqueBatches()
 
             QSGGeometryNode *gnj = ej->node;
 
-            const QSGGeometry *gniGeometry = gni->geometry();
-            const QSGMaterial *gniMaterial = gni->activeMaterial();
             const QSGGeometry *gnjGeometry = gnj->geometry();
             const QSGMaterial *gnjMaterial = gnj->activeMaterial();
             if (gni->clipList() == gnj->clipList()
@@ -1859,6 +1922,8 @@ void Renderer::prepareOpaqueBatches()
             }
         }
 
+        if (!links && i - j > 64)
+            ++longScans;
         batch->lastOrderInBatch = next->order;
     }
 }
@@ -1929,7 +1994,9 @@ void Renderer::prepareAlphaBatches()
         ei->batch = batch;
 
         QSGGeometryNode *gni = ei->node;
-        batch->positionAttribute = qsg_positionAttribute(gni->geometry());
+        const QSGGeometry *gniGeometry = gni->geometry();
+        const QSGMaterial *gniMaterial = gni->activeMaterial();
+        batch->positionAttribute = qsg_positionAttribute(gniGeometry);
 
         Rect overlapBounds;
         overlapBounds.set(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
@@ -1953,8 +2020,6 @@ void Renderer::prepareAlphaBatches()
             if (gnj->geometry()->vertexCount() == 0)
                 continue;
 
-            const QSGGeometry *gniGeometry = gni->geometry();
-            const QSGMaterial *gniMaterial = gni->activeMaterial();
             const QSGGeometry *gnjGeometry = gnj->geometry();
             const QSGMaterial *gnjMaterial = gnj->activeMaterial();
             if (gni->clipList() == gnj->clipList()
@@ -2036,6 +2101,88 @@ static inline float calculateElementZOrder(const Element *e, qreal zRange)
  * iBase: The starting index for this element in the batch
  */
 
+// Translate packed Point2D data while uploading it. Avoid reading back the
+// destination, which may be a write-combined graphics buffer.
+static inline void uploadTranslatedPoints(char *dst, const char *src, int count, float x, float y)
+{
+    static_assert(sizeof(Pt) == 2 * sizeof(float));
+#if defined(__AVX2__)
+    const __m256 delta = _mm256_setr_ps(x, y, x, y, x, y, x, y);
+    for (; count >= 4; count -= 4) {
+        __m256 points;
+        memcpy(&points, src, sizeof(points));
+        points = _mm256_add_ps(points, delta);
+        memcpy(dst, &points, sizeof(points));
+        src += sizeof(points);
+        dst += sizeof(points);
+    }
+#elif defined(__ARM_NEON)
+    const float32x4_t delta = { x, y, x, y };
+    for (; count >= 2; count -= 2) {
+        float32x4_t points;
+        memcpy(&points, src, sizeof(points));
+        points = vaddq_f32(points, delta);
+        memcpy(dst, &points, sizeof(points));
+        src += sizeof(points);
+        dst += sizeof(points);
+    }
+#endif
+    for (; count > 0; --count) {
+        Pt p;
+        memcpy(&p, src, sizeof(p));
+        p.x += x;
+        p.y += y;
+        memcpy(dst, &p, sizeof(p));
+        src += sizeof(p);
+        dst += sizeof(p);
+    }
+}
+
+// Colored and textured vertices have a packed position followed by opaque
+// attributes. Preserve the attribute bits (including signed zeros and NaNs).
+template<int Stride>
+static inline void uploadTranslatedVertices(char *dst, const char *src, int count, float x, float y)
+{
+    for (int i = 0; i < count; ++i, src += Stride, dst += Stride) {
+        Pt p;
+        memcpy(&p, src, sizeof(p));
+        p.x += x;
+        p.y += y;
+        memcpy(dst, &p, sizeof(p));
+        memcpy(dst + sizeof(p), src + sizeof(p), Stride - sizeof(p));
+    }
+}
+
+template<typename Index>
+static inline int uploadIndices(const QSGGeometry *g, int vertices, Index *out, Index &base)
+{
+    const Index first = base;
+    const int mode = g->drawingMode();
+    const bool strip = mode == QSGGeometry::DrawTriangleStrip;
+    const int sourceCount = g->indexCount();
+    int count = sourceCount ? sourceCount : vertices;
+    if (!strip)
+        count = qsg_fixIndexCount(count, mode);
+    if (sourceCount) {
+        const quint16 *src = g->indexDataAsUShort();
+        if (strip)
+            *out++ = first + src[0];
+        for (int i = 0; i < count; ++i)
+            out[i] = first + src[i];
+    } else {
+        if (strip)
+            *out++ = first;
+        for (int i = 0; i < count; ++i)
+            out[i] = first + i;
+    }
+    if (strip) {
+        out[count] = count ? out[count - 1] : first;
+        count += 2;
+    }
+    base = first + vertices;
+    return count;
+}
+
 void Renderer::uploadMergedElement(Element *e, int vaOffset, char **vertexData, char **zData, char **indexData, void *iBasePtr, int *indexCount)
 {
     if (Q_UNLIKELY(debug_upload())) qDebug() << "  - uploading element:" << e << e->node << (void *) *vertexData << (qintptr) (*zData - *vertexData) << (qintptr) (*indexData - *vertexData);
@@ -2046,21 +2193,31 @@ void Renderer::uploadMergedElement(Element *e, int vaOffset, char **vertexData, 
 
     const int vCount = g->vertexCount();
     const int vSize = g->sizeOfVertex();
-    memcpy(*vertexData, g->vertexData(), vSize * vCount);
-
-    // apply vertex transform..
-    char *vdata = *vertexData + vaOffset;
-    if (localx.flags() == QMatrix4x4::Translation) {
-        for (int i=0; i<vCount; ++i) {
-            Pt *p = (Pt *) vdata;
-            p->x += localxdata[12];
-            p->y += localxdata[13];
-            vdata += vSize;
-        }
-    } else if (localx.flags() > QMatrix4x4::Translation) {
-        for (int i=0; i<vCount; ++i) {
-            ((Pt *) vdata)->map(localx);
-            vdata += vSize;
+    if (localx.flags() == QMatrix4x4::Translation && !vaOffset
+        && (vSize == sizeof(Pt) || vSize == 12 || vSize == 16)) {
+        const auto *src = static_cast<const char *>(g->vertexData());
+        const float x = localxdata[12], y = localxdata[13];
+        if (vSize == sizeof(Pt))
+            uploadTranslatedPoints(*vertexData, src, vCount, x, y);
+        else if (vSize == 12)
+            uploadTranslatedVertices<12>(*vertexData, src, vCount, x, y);
+        else
+            uploadTranslatedVertices<16>(*vertexData, src, vCount, x, y);
+    } else {
+        memcpy(*vertexData, g->vertexData(), vSize * vCount);
+        char *vdata = *vertexData + vaOffset;
+        if (localx.flags() == QMatrix4x4::Translation) {
+            for (int i = 0; i < vCount; ++i) {
+                Pt *p = reinterpret_cast<Pt *>(vdata);
+                p->x += localxdata[12];
+                p->y += localxdata[13];
+                vdata += vSize;
+            }
+        } else if (localx.flags() > QMatrix4x4::Translation) {
+            for (int i = 0; i < vCount; ++i) {
+                reinterpret_cast<Pt *>(vdata)->map(localx);
+                vdata += vSize;
+            }
         }
     }
 
@@ -2072,65 +2229,11 @@ void Renderer::uploadMergedElement(Element *e, int vaOffset, char **vertexData, 
         *zData += vCount * sizeof(float);
     }
 
-    int iCount = g->indexCount();
-    if (m_uint32IndexForRhi) {
-        // can only happen when using the rhi
-        quint32 *iBase = (quint32 *) iBasePtr;
-        quint32 *indices = (quint32 *) *indexData;
-        if (iCount == 0) {
-            iCount = vCount;
-            if (g->drawingMode() == QSGGeometry::DrawTriangleStrip)
-                *indices++ = *iBase;
-            else
-                iCount = qsg_fixIndexCount(iCount, g->drawingMode());
-
-            for (int i=0; i<iCount; ++i)
-                indices[i] = *iBase + i;
-        } else {
-            // source index data in QSGGeometry is always ushort (we would not merge otherwise)
-            const quint16 *srcIndices = g->indexDataAsUShort();
-            if (g->drawingMode() == QSGGeometry::DrawTriangleStrip)
-                *indices++ = *iBase + srcIndices[0];
-            else
-                iCount = qsg_fixIndexCount(iCount, g->drawingMode());
-
-            for (int i=0; i<iCount; ++i)
-                indices[i] = *iBase + srcIndices[i];
-        }
-        if (g->drawingMode() == QSGGeometry::DrawTriangleStrip) {
-            indices[iCount] = indices[iCount - 1];
-            iCount += 2;
-        }
-        *iBase += vCount;
-    } else {
-        // normally batching is only done for ushort index data
-        quint16 *iBase = (quint16 *) iBasePtr;
-        quint16 *indices = (quint16 *) *indexData;
-        if (iCount == 0) {
-            iCount = vCount;
-            if (g->drawingMode() == QSGGeometry::DrawTriangleStrip)
-                *indices++ = *iBase;
-            else
-                iCount = qsg_fixIndexCount(iCount, g->drawingMode());
-
-            for (int i=0; i<iCount; ++i)
-                indices[i] = *iBase + i;
-        } else {
-            const quint16 *srcIndices = g->indexDataAsUShort();
-            if (g->drawingMode() == QSGGeometry::DrawTriangleStrip)
-                *indices++ = *iBase + srcIndices[0];
-            else
-                iCount = qsg_fixIndexCount(iCount, g->drawingMode());
-
-            for (int i=0; i<iCount; ++i)
-                indices[i] = *iBase + srcIndices[i];
-        }
-        if (g->drawingMode() == QSGGeometry::DrawTriangleStrip) {
-            indices[iCount] = indices[iCount - 1];
-            iCount += 2;
-        }
-        *iBase += vCount;
-    }
+    const int iCount = m_uint32IndexForRhi
+            ? uploadIndices(g, vCount, reinterpret_cast<quint32 *>(*indexData),
+                            *static_cast<quint32 *>(iBasePtr))
+            : uploadIndices(g, vCount, reinterpret_cast<quint16 *>(*indexData),
+                            *static_cast<quint16 *>(iBasePtr));
 
     *vertexData += vCount * vSize;
     *indexData += iCount * mergedIndexElemSize();
@@ -3831,6 +3934,8 @@ void Renderer::deleteRemovedElements()
  */
 void Renderer::cleanupRemovedElements()
 {
+    if (!m_elementsToDelete.size())
+        return;
     for (int i=0; i<m_opaqueBatches.size(); ++i)
         m_opaqueBatches.at(i)->cleanupRemovedElements();
     for (int i=0; i<m_alphaBatches.size(); ++i)

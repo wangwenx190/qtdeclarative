@@ -63,6 +63,7 @@ private slots:
     void listPropertyReplaceIfNotDefault();
     void functionExpressions();
     void versionChecksForAheadOfTimeUnits();
+    void generatedUnitIndex();
     void retainedResources();
     void skippedResources();
 
@@ -586,6 +587,68 @@ void tst_qmlcachegen::versionChecksForAheadOfTimeUnits()
         CleanlyLoadingComponent component(&engine, QUrl("qrc:/data/versionchecks.qml"));
         QCOMPARE(component.status(), QQmlComponent::Ready);
     }
+}
+
+void tst_qmlcachegen::generatedUnitIndex()
+{
+    using M = QQmlMetaType;
+    using Error = M::CachedUnitLookupError;
+    const QUrl typed(u"qrc:/data/typedLookup.qml"_s);
+    const QUrl mixed(u"qrc:/data/mixedLookup.qml"_s);
+    Error error;
+    const auto *complete = M::findCachedCompilationUnit(typed, M::RequireFullyTyped, &error);
+    QCOMPARE(error, Error::NoError);
+    QVERIFY(complete);
+    QCOMPARE(complete->nativeFunctionCount, 2u);
+    QVERIFY(!M::findCachedCompilationUnit(mixed, M::RequireFullyTyped, &error));
+    QCOMPARE(error, Error::NotFullyTyped);
+    const auto *partial = M::findCachedCompilationUnit(mixed, M::AcceptUntyped, &error);
+    QVERIFY(partial);
+    QVERIFY(partial->nativeFunctionCount > 0);
+    QVERIFY(partial->nativeFunctionCount < partial->qmlData->functionTableSize);
+
+    // Two modules can provide the same directory. Removal must expose the next
+    // entry, while a directory hash collision must not shadow either module.
+    const QUrl url(u"qrc:/test/a/../%C3%A9.qml"_s);
+    const QQmlPrivate::QmlUnitCacheEntry first[] = { { u"\u00e9.qml", complete } };
+    const QQmlPrivate::QmlUnitCacheEntry second[] = { { u"\u00e9.qml", partial } };
+    const uint hash = qt_hash(u"/test/");
+    QQmlPrivate::RegisterQmlUnitCacheHook collision{2, hash, u"/else/", second, 1};
+    uint slotsByName[4] = {};
+    const uint slot = QQmlPrivate::RegisterQmlUnitCacheHook::fileHash(first[0].fileName) & 3;
+    const QQmlPrivate::QmlUnitCacheEntry indexed[] = { { u"other.qml", partial }, first[0] };
+    slotsByName[slot] = 1;
+    slotsByName[(slot + 1) & 3] = 2;
+    QQmlPrivate::RegisterQmlUnitCacheHook a{3, hash, u"/test/", indexed, 2, slotsByName, 3};
+    QQmlPrivate::RegisterQmlUnitCacheHook b{2, hash, u"/test/", second, 1};
+    auto add = [](auto &hook) {
+        QQmlPrivate::qmlregister(QQmlPrivate::QmlUnitCacheHookRegistration, &hook);
+    };
+    auto remove = [](auto &hook) {
+        QQmlPrivate::qmlunregister(QQmlPrivate::QmlUnitCacheHookRegistration, quintptr(&hook));
+    };
+    auto lookup = [&]() { return M::findCachedCompilationUnit(url, M::AcceptUntyped, &error); };
+    add(collision);
+    const auto cleanup = qScopeGuard([&]() { remove(a); remove(b); remove(collision); });
+    add(a);
+    add(b);
+    QCOMPARE(lookup(), complete);
+    remove(a);
+    QCOMPARE(lookup(), partial);
+    remove(b);
+    QVERIFY(!lookup());
+    QCOMPARE(error, Error::NoUnitFound);
+
+    QQmlEngine engine;
+    CleanlyLoadingComponent component(&engine, mixed);
+    QScopedPointer<QObject> object(component.create());
+    QVERIFY(object);
+    QVariant map;
+    QVERIFY(QMetaObject::invokeMethod(object.data(), "buildMap", Q_RETURN_ARG(QVariant, map)));
+    const auto result = map.value<QJSValue>();
+    for (const auto &key : { u"0"_s, u"01"_s, u"4294967294"_s, u"4294967295"_s,
+                             u"\u6c49\u5b57"_s, u"@tag"_s, u"Aa"_s, u"BB"_s })
+        QCOMPARE(result.property(key).toString(), key);
 }
 
 void tst_qmlcachegen::retainedResources()

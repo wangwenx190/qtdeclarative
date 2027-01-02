@@ -479,8 +479,8 @@ QTypeRevision QQmlPluginImporter::importDynamicPlugin(
 QString QQmlPluginImporter::resolvePlugin(const QString &qmldirPluginPath, const QString &baseName)
 {
 #if defined(Q_OS_WIN)
-    static const QString prefix;
-    static const QStringList suffixes = {
+    static constexpr QLatin1StringView prefix("");
+    static constexpr QLatin1StringView suffixes[] = {
     # ifdef QT_DEBUG
         QLatin1String("d.dll"), // try a qmake-style debug build first
         QLatin1String(".dll")
@@ -490,8 +490,8 @@ QString QQmlPluginImporter::resolvePlugin(const QString &qmldirPluginPath, const
     # endif
     };
 #elif defined(Q_OS_DARWIN)
-    static const QString prefix = QLatin1String("lib");
-    static const QStringList suffixes = {
+    static constexpr QLatin1StringView prefix = QLatin1String("lib");
+    static constexpr QLatin1StringView suffixes[] = {
     # ifdef QT_DEBUG
         QLatin1String("_debug.dylib"), // try a qmake-style debug build first
         QLatin1String(".dylib"),
@@ -503,10 +503,10 @@ QString QQmlPluginImporter::resolvePlugin(const QString &qmldirPluginPath, const
         QLatin1String(".bundle")
     };
 #else  // Unix
-    static const QString prefix = QLatin1String("lib");
-    static const QStringList suffixes = {
+    static constexpr QLatin1StringView prefix = QLatin1String("lib");
+    static constexpr QLatin1StringView suffixes[] = {
     # if defined(Q_OS_ANDROID)
-        QStringLiteral(LIBS_SUFFIX),
+        QLatin1StringView(LIBS_SUFFIX),
     # endif
         QLatin1String(".so")
     };
@@ -541,7 +541,7 @@ QString QQmlPluginImporter::resolvePlugin(const QString &qmldirPluginPath, const
             resolvedBasePath += u'/';
 
         QString resolvedPath = resolvedBasePath + prefix + baseName;
-        for (const QString &suffix : suffixes) {
+        for (QLatin1StringView suffix : suffixes) {
             QString cleanPath = typeLoader->cleanFilePath(resolvedPath + suffix);
             if (!cleanPath.isEmpty())
                 return cleanPath;
@@ -555,7 +555,7 @@ QString QQmlPluginImporter::resolvePlugin(const QString &qmldirPluginPath, const
             QString pluginName = qmldirPath.mid(21) + u'/' + baseName;
             pluginName.replace(QLatin1Char('/'), QLatin1Char('_'));
             QString bundledPath = resolvedBasePath + QLatin1String("lib") + pluginName;
-            for (const QString &suffix : suffixes) {
+            for (QLatin1StringView suffix : suffixes) {
                 const QString absolutePath = typeLoader->cleanFilePath(bundledPath + suffix);
                 if (!absolutePath.isEmpty()) {
                     qWarning("The implicit resolving of Qml plugin locations using the URI "

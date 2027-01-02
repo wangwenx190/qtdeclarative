@@ -19,7 +19,7 @@ QT_BEGIN_NAMESPACE
 // If you update the data structures in qv4compileddata_p.h, then you also need to
 // update the comparison functions below. Only after making sure the comparisons
 // are fine, bump the version in the static_assert.
-static_assert(QV4_DATA_STRUCTURE_VERSION == 0x57);
+static_assert(QV4_DATA_STRUCTURE_VERSION == 0x58);
 
 namespace QV4::CompiledData {
 
@@ -398,7 +398,12 @@ struct UnitDiffer
     {
         Q_ASSERT(oldName < oldUnit->stringTableSize);
         Q_ASSERT(newName < newUnit->stringTableSize);
-        return oldUnit->stringAtInternal(oldName) == newUnit->stringAtInternal(newName);
+        // Both records use the same little-endian encoding. Hashes are only
+        // a rejection filter, including when an array index equals a hash.
+        const auto *a = oldUnit->stringRecord(oldName);
+        const auto *b = newUnit->stringRecord(newName);
+        return a->lengthAndFlags == b->lengthAndFlags && a->hash == b->hash
+                && std::memcmp(a + 1, b + 1, size_t(a->length()) * sizeof(quint16)) == 0;
     }
 
     bool unitMetadataContentEqual() const

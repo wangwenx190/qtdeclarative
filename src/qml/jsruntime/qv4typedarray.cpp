@@ -8,8 +8,17 @@
 #include "qv4symbol_p.h"
 #include "qv4runtime_p.h"
 #include <QtCore/qatomic.h>
+#include <QtCore/qalgorithms.h>
 
+#if defined(__AVX2__)
+#  include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(Q_PROCESSOR_ARM_64)
+#  include <arm_neon.h>
+#endif
+
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 using namespace QV4;
 
@@ -110,6 +119,98 @@ void writeValue(char *data, Value value)
 }
 
 template <typename T>
+void fillValues(char *data, uint count, Value value)
+{
+    std::fill_n(reinterpret_cast<T *>(data), count, valueToType<T>(value));
+}
+
+// This path is only used for unshared storage. Never load beyond the view,
+// even when the underlying ArrayBuffer would contain another full vector.
+template <bool MatchNaN, typename T>
+const T *findFloating(const T *p, const T *end, T value)
+{
+#if defined(__AVX2__)
+    constexpr int lanes = 32 / sizeof(T);
+    const auto matches = [value](const T *ptr) {
+        if constexpr (std::is_same_v<T, float>) {
+            const __m256 v = _mm256_loadu_ps(ptr);
+            return MatchNaN ? _mm256_cmp_ps(v, v, _CMP_UNORD_Q)
+                            : _mm256_cmp_ps(v, _mm256_set1_ps(value), _CMP_EQ_OQ);
+        } else {
+            const __m256d v = _mm256_loadu_pd(ptr);
+            return _mm256_castpd_ps(MatchNaN ? _mm256_cmp_pd(v, v, _CMP_UNORD_Q)
+                                             : _mm256_cmp_pd(v, _mm256_set1_pd(value), _CMP_EQ_OQ));
+        }
+    };
+    // Test 128 bytes per branch on long misses. Revisit only the winning
+    // block in order so that the first hit, including a signed zero, wins.
+    for (; end - p >= 4 * lanes; p += 4 * lanes) {
+        const __m256 lo = _mm256_or_ps(matches(p), matches(p + lanes));
+        const __m256 hi = _mm256_or_ps(matches(p + 2 * lanes), matches(p + 3 * lanes));
+        if (_mm256_movemask_ps(_mm256_or_ps(lo, hi)))
+            break;
+    }
+    for (; end - p >= lanes; p += lanes) {
+        // A double comparison sets two adjacent 32-bit mask lanes.
+        const uint mask = _mm256_movemask_ps(matches(p));
+        if (mask)
+            return p + qCountTrailingZeroBits(mask) / (sizeof(T) / sizeof(float));
+    }
+#elif defined(__ARM_NEON) && defined(Q_PROCESSOR_ARM_64)
+    constexpr int lanes = 16 / sizeof(T);
+    for (; end - p >= lanes; p += lanes) {
+        uint32x4_t mask;
+        if constexpr (std::is_same_v<T, float>) {
+            const float32x4_t v = vld1q_f32(p);
+            mask = vceqq_f32(v, MatchNaN ? v : vdupq_n_f32(value));
+        } else {
+            const float64x2_t v = vld1q_f64(p);
+            mask = vreinterpretq_u32_u64(vceqq_f64(v, MatchNaN ? v : vdupq_n_f64(value)));
+        }
+        // Locate the first match in scalar order only for the winning vector.
+        if (vmaxvq_u32(MatchNaN ? vmvnq_u32(mask) : mask))
+            break;
+    }
+#endif
+    if constexpr (MatchNaN)
+        return std::find_if(p, end, [](T v) { return std::isnan(v); });
+    else
+        return std::find(p, end, value);
+}
+
+template <typename Element>
+qint64 findValue(const char *data, uint start, uint length, double needle, bool matchNaN)
+{
+    using T = std::conditional_t<std::is_same_v<Element, ClampedUInt8>, quint8, Element>;
+    const T *base = reinterpret_cast<const T *>(data);
+    const T *end = base + length;
+    const T *found;
+    if constexpr (std::is_floating_point_v<T>) {
+        if (std::isnan(needle)) {
+            if (!matchNaN)
+                return -1;
+            found = findFloating<true>(base + start, end, T(0));
+        } else {
+            // Check representability once instead of widening every array element.
+            if constexpr (std::is_same_v<T, float>) {
+                if (std::isfinite(needle) && std::abs(needle) > std::numeric_limits<float>::max())
+                    return -1;
+                if (double(float(needle)) != needle)
+                    return -1;
+            }
+            found = findFloating<false>(base + start, end, T(needle));
+        }
+    } else {
+        if (!(needle >= std::numeric_limits<T>::lowest() && needle <= std::numeric_limits<T>::max())
+                || needle != std::trunc(needle)) {
+            return -1;
+        }
+        found = std::find(base + start, end, T(needle));
+    }
+    return found == end ? -1 : qint64(found - base);
+}
+
+template <typename T>
 ReturnedValue atomicAdd(char *data, Value v)
 {
     T value = valueToType<T>(v);
@@ -200,6 +301,8 @@ constexpr TypedArrayOperations TypedArrayOperations::create(const char *name)
              name,
              ::readValue<T>,
              ::writeValue<T>,
+             ::fillValues<T>,
+             ::findValue<T>,
              { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
              nullptr,
              nullptr,
@@ -214,6 +317,8 @@ constexpr TypedArrayOperations TypedArrayOperations::createWithAtomics(const cha
              name,
              ::readValue<T>,
              ::writeValue<T>,
+             ::fillValues<T>,
+             ::findValue<T>,
              { ::atomicAdd<T>, ::atomicAnd<T>, ::atomicExchange<T>, ::atomicOr<T>, ::atomicSub<T>, ::atomicXor<T> },
              ::atomicCompareExchange<T>,
              ::atomicLoad<T>,
@@ -289,13 +394,15 @@ ReturnedValue TypedArrayCtor::virtualCallAsConstructor(const FunctionObject *f, 
     Scoped<TypedArray> typedArray(scope, argc ? argv[0] : Value::undefinedValue());
     if (!!typedArray) {
         // ECMA 6 22.2.1.2
-        Scoped<ArrayBuffer> buffer(scope, typedArray->d()->buffer);
+        Scoped<SharedArrayBuffer> buffer(scope, typedArray->d()->buffer);
         if (!buffer || buffer->hasDetachedArrayData())
             return scope.engine->throwTypeError();
         uint srcElementSize = typedArray->bytesPerElement();
         uint destElementSize = operations[that->d()->type].bytesPerElement;
         uint byteLength = typedArray->byteLength();
-        uint destByteLength = byteLength*destElementSize/srcElementSize;
+        uint destByteLength;
+        if (qMulOverflow(typedArray->length(), destElementSize, &destByteLength))
+            return scope.engine->throwRangeError(QStringLiteral("TypedArray is too large"));
 
         Scoped<ArrayBuffer> newBuffer(scope, scope.engine->newArrayBuffer(destByteLength));
         if (scope.hasException())
@@ -309,8 +416,8 @@ ReturnedValue TypedArrayCtor::virtualCallAsConstructor(const FunctionObject *f, 
         const char *src = buffer->constArrayData() + typedArray->byteOffset();
         char *dest = newBuffer->arrayData();
 
-        // check if src and new type have the same size. In that case we can simply memcpy the data
-        if (srcElementSize == destElementSize) {
+        // Equal size does not imply equal representation (e.g. Int32 and Float32).
+        if (typedArray->d()->type == array->d()->type) {
             memcpy(dest, src, byteLength);
         } else {
             // not same size, we need to loop
@@ -327,7 +434,7 @@ ReturnedValue TypedArrayCtor::virtualCallAsConstructor(const FunctionObject *f, 
         updateProto(scope, array);
         return array.asReturnedValue();
     }
-    Scoped<ArrayBuffer> buffer(scope, argc ? argv[0] : Value::undefinedValue());
+    Scoped<SharedArrayBuffer> buffer(scope, argc ? argv[0] : Value::undefinedValue());
     if (!!buffer) {
         // ECMA 6 22.2.1.4
 
@@ -336,9 +443,12 @@ ReturnedValue TypedArrayCtor::virtualCallAsConstructor(const FunctionObject *f, 
         if (buffer->hasDetachedArrayData())
             return scope.engine->throwTypeError();
 
-        uint byteOffset = (uint)dbyteOffset;
-        uint elementSize = operations[that->d()->type].bytesPerElement;
-        if (dbyteOffset < 0 || (byteOffset % elementSize) || dbyteOffset > buffer->arrayDataLength())
+        CHECK_EXCEPTION();
+        if (dbyteOffset < 0 || dbyteOffset > buffer->arrayDataLength())
+            return scope.engine->throwRangeError(QStringLiteral("new TypedArray: invalid byteOffset"));
+        const uint byteOffset = uint(dbyteOffset);
+        const uint elementSize = operations[that->d()->type].bytesPerElement;
+        if (byteOffset % elementSize)
             return scope.engine->throwRangeError(QStringLiteral("new TypedArray: invalid byteOffset"));
 
         uint byteLength;
@@ -347,13 +457,13 @@ ReturnedValue TypedArrayCtor::virtualCallAsConstructor(const FunctionObject *f, 
             if (buffer->arrayDataLength() < byteOffset || byteLength % elementSize)
                 return scope.engine->throwRangeError(QStringLiteral("new TypedArray: invalid length"));
         } else {
-            double l = qBound(0., argv[2].toInteger(), (double)UINT_MAX);
+            double l = argv[2].toInteger();
             if (scope.hasException())
                 return Encode::undefined();
             if (buffer->hasDetachedArrayData())
                 return scope.engine->throwTypeError();
             l *= elementSize;
-            if (buffer->arrayDataLength() - byteOffset < l)
+            if (l < 0 || buffer->arrayDataLength() - byteOffset < l)
                 return scope.engine->throwRangeError(QStringLiteral("new TypedArray: invalid length"));
             byteLength = (uint)l;
         }
@@ -770,10 +880,6 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_fill(const FunctionObject *b,
     if (scope.hasException() || v->hasDetachedArrayData())
         return scope.engine->throwTypeError();
 
-    char *data = v->arrayData();
-    uint bytesPerElement = v->bytesPerElement();
-    uint byteOffset = v->byteOffset();
-
     Value value;
     if (!argc)
         value.setDouble(std::numeric_limits<double>::quiet_NaN());
@@ -782,9 +888,19 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_fill(const FunctionObject *b,
     else
         value.setDouble(argv[0].toNumber());
 
-    while (k < fin) {
-        v->d()->type->write(data + byteOffset + k * bytesPerElement, value);
-        k++;
+    // Conversion can run JavaScript. Only acquire storage once it has completed.
+    CHECK_EXCEPTION();
+    if (v->hasDetachedArrayData())
+        return scope.engine->throwTypeError();
+    if (k < fin) {
+        char *data = v->arrayData() + v->byteOffset();
+        const auto *type = v->d()->type;
+        if (v->d()->buffer->isSharedArrayBuffer()) {
+            for (; k < fin; ++k)
+                type->write(data + k * type->bytesPerElement, value);
+        } else {
+            type->fill(data + k * type->bytesPerElement, fin - k, value);
+        }
     }
 
     return v.asReturnedValue();
@@ -987,10 +1103,19 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_includes(const FunctionObject
         }
     }
 
+    CHECK_EXCEPTION();
+    if (k >= len)
+        return Encode(false);
+    const Value needle = argc ? argv[0] : Value::undefinedValue();
+    if (!v->hasDetachedArrayData() && !v->d()->buffer->isSharedArrayBuffer()) {
+        return Encode(needle.isNumber()
+                      && v->d()->type->find(v->constArrayData() + v->byteOffset(),
+                                             uint(k), len, toDouble(needle), true) >= 0);
+    }
     ScopedValue val(scope);
     while (k < len) {
         val = v->get(k);
-        if (val->sameValueZero(argv[0])) {
+        if (val->sameValueZero(needle)) {
             return Encode(true);
         }
         k++;
@@ -1023,15 +1148,11 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_indexOf(const FunctionObject 
         fromIndex = (uint) f;
     }
 
-    if (v->isStringObject()) {
-        ScopedValue value(scope);
-        for (uint k = fromIndex; k < len; ++k) {
-            bool exists;
-            value = v->get(k, &exists);
-            if (exists && RuntimeHelpers::strictEqual(value, searchValue))
-                return Encode(k);
-        }
-        return Encode(-1);
+    if (!v->hasDetachedArrayData() && !v->d()->buffer->isSharedArrayBuffer()) {
+        if (!searchValue->isNumber())
+            return Encode(-1);
+        return Encode(double(v->d()->type->find(v->constArrayData() + v->byteOffset(),
+                                                fromIndex, len, toDouble(*searchValue), false)));
     }
 
     ScopedValue value(scope);
@@ -1366,7 +1487,7 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_set(const FunctionObject *b, 
     Scoped<TypedArray> a(scope, *thisObject);
     if (!a)
         return scope.engine->throwTypeError();
-    Scoped<ArrayBuffer> buffer(scope, a->d()->buffer);
+    Scoped<SharedArrayBuffer> buffer(scope, a->d()->buffer);
 
     double doffset = argc >= 2 ? argv[1].toInteger() : 0;
     if (scope.hasException())
@@ -1417,7 +1538,7 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_set(const FunctionObject *b, 
     }
 
     // src is a typed array
-    Scoped<ArrayBuffer> srcBuffer(scope, srcTypedArray->d()->buffer);
+    Scoped<SharedArrayBuffer> srcBuffer(scope, srcTypedArray->d()->buffer);
     if (!srcBuffer || srcBuffer->hasDetachedArrayData())
         return scope.engine->throwTypeError();
 
@@ -1514,7 +1635,7 @@ ReturnedValue IntrinsicTypedArrayPrototype::method_subarray(const FunctionObject
     if (!a)
         return scope.engine->throwTypeError();
 
-    Scoped<ArrayBuffer> buffer(scope, a->d()->buffer);
+    Scoped<SharedArrayBuffer> buffer(scope, a->d()->buffer);
     Q_ASSERT(buffer);
 
     int len = a->length();

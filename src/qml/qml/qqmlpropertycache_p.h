@@ -155,7 +155,7 @@ enum class CheckMode : uint8_t {
     Full
 };
 
-[[nodiscard]] Q_AUTOTEST_EXPORT Status handleOverride(QQmlPropertyData &overridingProperty,
+[[nodiscard]] Q_QML_EXPORT Status handleOverride(QQmlPropertyData &overridingProperty,
                                                       QQmlPropertyData *existingProperty,
                                                       CheckMode mode = CheckMode::Minimal);
 
@@ -237,6 +237,27 @@ public:
 
     const QQmlPropertyData *property(int) const;
     const QQmlPropertyData *maybeUnresolvedProperty(int) const;
+
+    // Indices are relative to each cache layer, so rebasing and invalidating
+    // a parent do not leave absolute indices in derived caches.
+    template<typename F>
+    void forEachRequiredProperty(int first, int end, const F &visit) const
+    {
+        if (_parent && first < propertyIndexCacheStart)
+            _parent->forEachRequiredProperty(first, qMin(end, propertyIndexCacheStart), visit);
+        for (int local : requiredProperties) {
+            const int index = propertyIndexCacheStart + local;
+            if (index >= end)
+                break;
+            if (index >= first)
+                visit(&propertyIndexCache.at(local));
+        }
+    }
+
+    bool hasRequiredProperties() const
+    {
+        return !requiredProperties.isEmpty() || (_parent && _parent->hasRequiredProperties());
+    }
     const QQmlPropertyData *method(int) const;
     const QQmlPropertyData *signal(int index) const;
     QQmlEnumData *qmlEnum(int) const;
@@ -439,6 +460,7 @@ private:
     QQmlPropertyCache::ConstPtr _parent;
 
     IndexCache propertyIndexCache;
+    QList<int> requiredProperties;
     IndexCache methodIndexCache;
     IndexCache signalHandlerIndexCache;
     StringCache stringCache;
@@ -450,6 +472,7 @@ private:
     QByteArray _dynamicStringData;
     QByteArray _listPropertyAssignBehavior;
     QString _defaultPropertyName;
+    void clearArguments();
     QQmlPropertyCacheMethodArguments *argumentsCache = nullptr;
     int methodIndexCacheStart = 0;
     int signalHandlerIndexCacheStart = 0;

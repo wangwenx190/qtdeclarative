@@ -313,6 +313,7 @@ private:
 
     typedef std::function<bool(QQmlObjectCreatorSharedState *sharedState)> PendingAliasBinding;
     std::vector<PendingAliasBinding> pendingAliasBindings;
+    bool resolvePendingAliasBindings();
 
     template<typename Functor>
     void doPopulateDeferred(QObject *instance, int deferredIndex, Functor f)

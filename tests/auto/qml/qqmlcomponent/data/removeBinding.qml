@@ -24,7 +24,7 @@ QtObject {
             "objectName": "43",
         }
 
-        // add some junk argument to trigger the QQmlV4Function overload
+        // Extra arguments to the typed overload must not disturb the initial properties.
         const item = customItem.createObject(root, properties, 13)
 
         return item.objectName;

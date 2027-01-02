@@ -20,7 +20,7 @@ QQSK::State QQStyleKitPropertyResolver::s_cachedState = QQSK::StateFlag::Unspeci
 QVarLengthArray<QQSK::StateFlag, 10> QQStyleKitPropertyResolver::s_cachedStateList;
 QFont *QQStyleKitPropertyResolver::s_fontBeingResolved = nullptr;
 
-const QList<QQStyleKitExtendableControlType> &QQStyleKitPropertyResolver::baseTypesForType(
+QSpan<const QQStyleKitExtendableControlType> QQStyleKitPropertyResolver::baseTypesForType(
     QQStyleKitExtendableControlType exactType)
 {
     /* By default, the base types should mirror the class hierarchy in Qt Quick Controls.
@@ -43,7 +43,7 @@ const QList<QQStyleKitExtendableControlType> &QQStyleKitPropertyResolver::baseTy
      */
     switch (exactType) {
     case QQStyleKitReader::ApplicationWindow: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::ApplicationWindow };
         return t; }
     case QQStyleKitReader::Button:
@@ -55,7 +55,7 @@ const QList<QQStyleKitExtendableControlType> &QQStyleKitPropertyResolver::baseTy
     case QQStyleKitReader::RoundButton:
     case QQStyleKitReader::CheckBox:
     case QQStyleKitReader::SwitchControl: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::AbstractButton, QQStyleKitReader::Control };
         return t; }
     case QQStyleKitReader::CheckDelegate:
@@ -64,11 +64,11 @@ const QList<QQStyleKitExtendableControlType> &QQStyleKitPropertyResolver::baseTy
     case QQStyleKitReader::SwitchDelegate:
     case QQStyleKitReader::TableViewDelegate:
     case QQStyleKitReader::TreeViewDelegate: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::ItemDelegate, QQStyleKitReader::Control };
         return t; }
     case QQStyleKitReader::HeaderViewDelegate: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::TableViewDelegate, QQStyleKitReader::ItemDelegate, QQStyleKitReader::Control };
         return t;
     }
@@ -76,37 +76,37 @@ const QList<QQStyleKitExtendableControlType> &QQStyleKitPropertyResolver::baseTy
     case QQStyleKitReader::Drawer:
     case QQStyleKitReader::Menu:
     case QQStyleKitReader::ToolTip: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::Popup, QQStyleKitReader::Control };
         return t; }
     case QQStyleKitReader::Page:
     case QQStyleKitReader::Frame:
     case QQStyleKitReader::ToolBar: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::Pane, QQStyleKitReader::Control };
         return t; }
     case QQStyleKitReader::DialogButtonBox:
     case QQStyleKitReader::MenuBar:
     case QQStyleKitReader::TabBar: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::Container, QQStyleKitReader::Control };
         return t; }
     case QQStyleKitReader::GroupBox: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::Frame, QQStyleKitReader::Pane, QQStyleKitReader::Control };
         return t;
     }
     case QQStyleKitReader::SplitView: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::Container, QQStyleKitReader::Control };
         return t; }
     case QQStyleKitReader::TextField:
     case QQStyleKitReader::TextArea: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::TextInput, QQStyleKitReader::Control };
         return t; }
     default: {
-        static QList<QQStyleKitExtendableControlType> t =
+        static constexpr QQStyleKitExtendableControlType t[] =
             { QQStyleKitReader::Control };
         return t; }
     }
@@ -170,7 +170,7 @@ void QQStyleKitPropertyResolver::addTypeVariationsToReader(
     const AttachedVariationList &attachedVariations)
 {
     const QQStyleKitExtendableControlType styleReaderType = styleReader->controlType();
-    const auto &styleReaderBaseType = baseTypesForType(styleReaderType);
+    const auto styleReaderBaseType = baseTypesForType(styleReaderType);
 
     static PropertyPathIds ids;
     if (ids.property.property() == QQSK::Property::NoProperty) {
@@ -185,7 +185,7 @@ void QQStyleKitPropertyResolver::addTypeVariationsToReader(
 
     for (const QQStyleKitVariationAttached *attached : attachedVariations) {
         const auto parentType = attached->controlType();
-        const auto &parentBaseTypes = baseTypesForType(parentType);
+        const auto parentBaseTypes = baseTypesForType(parentType);
 
         /* Search for the 'variations' property set on the parentType, or any of its base
          * types, using normal propagation and fallback logic. Unlike when resolving other style
@@ -230,7 +230,7 @@ void QQStyleKitPropertyResolver::addInstanceVariationsToReader(
      * that the styleReader represents. The variations that are closest to styleReader
      * in the hierarchy will be added first and take precendence over the ones added last. */
     const QQStyleKitExtendableControlType styleReaderType = styleReader->controlType();
-    const auto &styleReaderBaseTypes = baseTypesForType(styleReaderType);
+    const auto styleReaderBaseTypes = baseTypesForType(styleReaderType);
 
     for (const QQStyleKitVariationAttached *attached : attachedVariations) {
         for (const QString &instanceVariationName : attached->variations()) {
@@ -455,7 +455,7 @@ QVariant QQStyleKitPropertyResolver::readPropertyInControl(
 QVariant QQStyleKitPropertyResolver::readPropertyInRelevantControls(
     const QQStyleKitControls *controls, const PropertyPathIds &ids,
     const QQStyleKitExtendableControlType exactType,
-    const QList<QQStyleKitExtendableControlType> &baseTypes)
+    QSpan<const QQStyleKitExtendableControlType> baseTypes)
 {
     if (!controls)
         return {};
@@ -500,7 +500,7 @@ QVariant QQStyleKitPropertyResolver::readPropertyInVariations(
     const QQStyleKitStyleAndThemeBase *styleOrTheme,
     const PropertyPathIds &ids,
     const QQStyleKitExtendableControlType exactType,
-    const QList<QQStyleKitExtendableControlType> &baseTypes)
+    QSpan<const QQStyleKitExtendableControlType> baseTypes)
 {
     bool foundAtLeastOneVariation = false;
     for (const QPointer<QQStyleKitVariation> &variation : variations) {
@@ -543,7 +543,7 @@ QVariant QQStyleKitPropertyResolver::readPropertyInStyle(
         rebuildVariationsForReader(styleReader, style);
 
     const QQStyleKitExtendableControlType exactType = styleReader->controlType();
-    const QList<QQStyleKitExtendableControlType> &baseTypes = baseTypesForType(exactType);
+    QSpan<const QQStyleKitExtendableControlType> baseTypes = baseTypesForType(exactType);
 
     QVariant value;
 
